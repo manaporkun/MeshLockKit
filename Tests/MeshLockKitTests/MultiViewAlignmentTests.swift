@@ -807,15 +807,16 @@ final class MultiViewAlignmentTests: XCTestCase {
             throw XCTSkip("Metal device unavailable on this system")
         }
         let coreMLDir = try stagedCoreMLDirectory()
-        let root = repoRoot()
-        let meshURL = root.appendingPathComponent("benchmarks/data/local/part.CATPart")
-        let clipDir = root.appendingPathComponent(
-            ".fp-cache/experiments/replay/part-9627559-simulated-v2"
-        )
+        guard let meshPath = ProcessInfo.processInfo.environment["MESHLOCK_TEST_MULTIVIEW_MESH"],
+              let clipPath = ProcessInfo.processInfo.environment["MESHLOCK_TEST_MULTIVIEW_CLIP"] else {
+            throw XCTSkip("Optional local multi-view fixture not set via MESHLOCK_TEST_MULTIVIEW_MESH / MESHLOCK_TEST_MULTIVIEW_CLIP")
+        }
+        let meshURL = URL(fileURLWithPath: meshPath)
+        let clipDir = URL(fileURLWithPath: clipPath, isDirectory: true)
         let manifestURL = clipDir.appendingPathComponent("manifest.json")
         guard FileManager.default.fileExists(atPath: meshURL.path),
               FileManager.default.fileExists(atPath: manifestURL.path) else {
-            throw XCTSkip("Optional local CATPart / simulated fixture not found")
+            throw XCTSkip("Optional local multi-view fixture not found")
         }
         let manifest = try XCTUnwrap(
             try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any]

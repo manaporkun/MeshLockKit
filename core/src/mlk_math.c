@@ -8,7 +8,7 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-const char *mlk_version_string(void) { return "1.3.0"; }
+const char *mlk_version_string(void) { return "2.0.0"; }
 uint32_t mlk_abi_version(void) { return (uint32_t)MLK_ABI_VERSION; }
 
 static float clampf(float x, float lo, float hi) {

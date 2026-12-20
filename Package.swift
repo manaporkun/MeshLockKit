@@ -12,13 +12,7 @@ let package = Package(
     ],
     targets: [
         .target(
-            name: "CMeshOptimizer",
-            path: "Sources/CMeshOptimizer",
-            publicHeadersPath: "include"
-        ),
-        .target(
             name: "MeshLockKit",
-            dependencies: ["CMeshOptimizer"],
             path: "Sources/MeshLockKit",
             resources: [
                 .process("CropRasterizer.metal"),
@@ -29,6 +23,5 @@ let package = Package(
             dependencies: ["MeshLockKit"],
             path: "Tests/MeshLockKitTests"
         ),
-    ],
-    cxxLanguageStandard: .cxx11
+    ]
 )

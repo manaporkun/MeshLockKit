@@ -51,8 +51,8 @@ extern "C" {
 /* Versioning                                                          */
 /* ------------------------------------------------------------------ */
 
-#define MLK_VERSION_MAJOR 1
-#define MLK_VERSION_MINOR 3
+#define MLK_VERSION_MAJOR 2
+#define MLK_VERSION_MINOR 0
 #define MLK_VERSION_PATCH 0
 /* (major << 16) | (minor << 8) | patch */
 #define MLK_ABI_VERSION \

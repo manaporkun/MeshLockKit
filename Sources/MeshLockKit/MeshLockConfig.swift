@@ -39,7 +39,7 @@ public enum FastShortlistStop: String, Sendable {
 
 /// Device-tier performance preset for iPhones, iPads, and Apple Silicon Macs.
 /// - `auto`: selects `.lite` (< 5 GB RAM), `.balanced` (5–7.5 GB), or `.pro` (>= 7.5 GB).
-/// Presets control optional imported-mesh decimation budgets and post-lock refinement.
+/// Presets control default registration speed and post-lock refinement budgets.
 public enum DevicePerformancePreset: String, CaseIterable, Codable, Identifiable, Sendable {
     case auto = "Auto"
     case lite = "Lite"
@@ -69,24 +69,18 @@ public enum DevicePerformancePreset: String, CaseIterable, Codable, Identifiable
             return DevicePresetSpec(
                 resolvedPreset: .lite,
                 defaultRegistrationSpeed: .fast,
-                meshDecimationThreshold: 20_000,
-                meshDecimationMaxTriangles: 15_000,
                 burstPolishFrames: 2
             )
         case .balanced, .auto:
             return DevicePresetSpec(
                 resolvedPreset: .balanced,
                 defaultRegistrationSpeed: .fast,
-                meshDecimationThreshold: 30_000,
-                meshDecimationMaxTriangles: 25_000,
                 burstPolishFrames: 3
             )
         case .pro:
             return DevicePresetSpec(
                 resolvedPreset: .pro,
                 defaultRegistrationSpeed: .fast,
-                meshDecimationThreshold: 50_000,
-                meshDecimationMaxTriangles: 40_000,
                 burstPolishFrames: 3
             )
         }
@@ -97,8 +91,6 @@ public enum DevicePerformancePreset: String, CaseIterable, Codable, Identifiable
 public struct DevicePresetSpec: Sendable, Equatable {
     public let resolvedPreset: DevicePerformancePreset
     public let defaultRegistrationSpeed: RegistrationSpeed
-    public let meshDecimationThreshold: Int
-    public let meshDecimationMaxTriangles: Int
     public let burstPolishFrames: Int
 }
 
@@ -131,10 +123,6 @@ public struct MeshLockConfig: Sendable {
     /// Stop refining weak Fast shortlists early and avoid scoring physically
     /// impossible batches. Set false to run the original complete shortlist.
     public var optimizeFastFallback: Bool
-    /// Opt in to topology-preserving quadric decimation of imported CAD meshes
-    /// above the resolved preset's triangle threshold. Off by default; the
-    /// preset caps are only used when this is `true`.
-    public var meshDecimationEnabled: Bool
     /// Optional diagnostic logger. Leave `nil` (or `.off`) for zero logging overhead.
     public var logger: MeshLockLogSink?
     /// CoreML detector bundle name loaded by the aligner (defaults to the stock
@@ -149,7 +137,6 @@ public struct MeshLockConfig: Sendable {
         escalateOnMarginalFit: Bool = true,
         fastPoseCulling: FastPoseCulling = .disabled,
         optimizeFastFallback: Bool = true,
-        meshDecimationEnabled: Bool = false,
         logger: MeshLockLogSink? = nil,
         detectorModelName: String = "DINOv2Small"
     ) {
@@ -159,7 +146,6 @@ public struct MeshLockConfig: Sendable {
         self.escalateOnMarginalFit = escalateOnMarginalFit
         self.fastPoseCulling = fastPoseCulling
         self.optimizeFastFallback = optimizeFastFallback
-        self.meshDecimationEnabled = meshDecimationEnabled
         self.logger = logger
         self.detectorModelName = detectorModelName
     }

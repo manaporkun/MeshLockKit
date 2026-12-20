@@ -1,5 +1,3 @@
-import CMeshOptimizer
-import Compression
 import Foundation
 import Metal
 import ModelIO
@@ -22,7 +20,7 @@ public enum CADUnitMode: String, CaseIterable, Codable, Identifiable, Sendable {
         case .millimeters: return 0.001
         case .inches: return 0.0254
         case .auto:
-            // CAD exports > 4.0 units are almost always mm (e.g. 160 mm DualSense, 390 mm PS5 Pro).
+            // CAD exports > 4.0 units are almost always mm (e.g. 160 mm part, 390 mm enclosure).
             if rawMaxExtent > 4.0 { return 0.001 }
             return 1.0
         }
@@ -41,7 +39,7 @@ public enum CADUpAxisMode: String, CaseIterable, Codable, Identifiable, Sendable
         let resolved: CADUpAxisMode
         if self == .auto {
             switch ext.lowercased() {
-            case "usdz", "usd", "usda", "usdc", "glb", "obj", "sldprt":
+            case "usdz", "usd", "usda", "usdc", "obj":
                 resolved = .yUp
             default:
                 resolved = .zUp
@@ -63,38 +61,42 @@ public enum CADUpAxisMode: String, CaseIterable, Codable, Identifiable, Sendable
     }
 }
 
-/// 100% on-device 3D mesh loader supporting `.usdz`, `.usd`, `.glb`, `.obj`, `.stl`, `.ply`, `.3mf`, SolidWorks `.sldprt`, and CATIA V5 `.CATPart`/`.cgr`.
+/// On-device 3D mesh loader for standard open formats (`.usdz`, `.usd`, `.obj`, `.stl`, `.ply`).
 /// Produces a normalized right-handed Z-up metric `CADTrackingMesh` (XY-centered, resting on Z = 0).
+/// For custom or proprietary CAD formats, parse into `RawGeometry` and call `normalizeAndBuildMesh`
+/// or pass metric Z-up buffers directly to `MeshLockAligner.makePreparedMesh(...)`.
 public enum UniversalMeshLoader {
     public static let supportedExtensions: Set<String> = [
-        "usdz", "usd", "usda", "usdc", "glb", "obj", "stl", "ply", "3mf", "sldprt", "catpart", "cgr",
+        "usdz", "usd", "usda", "usdc", "obj", "stl", "ply",
     ]
 
-    /// Triangle count at which opt-in quadric decimation begins.
-    /// Pass this threshold explicitly to `loadTrackingMesh` or enable
-    /// `MeshLockConfig.meshDecimationEnabled`; loading leaves meshes untouched by default.
-    public static let decimationTriangleThreshold = 30_000
-    /// Decimation stops once the triangle count is at or below this bound (~15k-25k band).
-    public static let decimationMaxTriangles = 25_000
+    public struct RawGeometry: Sendable {
+        public var vertices: [SIMD3<Float>]
+        public var normals: [SIMD3<Float>]
+        public var colors: [SIMD3<Float>]
+        public var indices: [UInt32]
 
-    struct RawGeometry {
-        var vertices: [SIMD3<Float>]
-        var normals: [SIMD3<Float>]
-        var colors: [SIMD3<Float>]
-        var indices: [UInt32]
+        public init(
+            vertices: [SIMD3<Float>],
+            normals: [SIMD3<Float>] = [],
+            colors: [SIMD3<Float>] = [],
+            indices: [UInt32]
+        ) {
+            self.vertices = vertices
+            self.normals = normals
+            self.colors = colors
+            self.indices = indices
+        }
     }
 
     public static func loadTrackingMesh(
         from url: URL,
-        unitMode: CADUnitMode,
-        upAxisMode: CADUpAxisMode,
-        device: MTLDevice,
-        decimationThreshold: Int? = nil,
-        decimationMaxTriangles: Int = UniversalMeshLoader.decimationMaxTriangles
+        unitMode: CADUnitMode = .auto,
+        upAxisMode: CADUpAxisMode = .auto,
+        device: MTLDevice
     ) throws -> CADTrackingMesh {
         let ext = url.pathExtension.lowercased()
         let raw: RawGeometry
-        var effectiveUnitMode = unitMode
         switch ext {
         case "ply":
             let plyMesh = try CADTrackingMesh(plyURL: url, device: device)
@@ -104,62 +106,34 @@ public enum UniversalMeshLoader {
                 colors: plyMesh.colors,
                 indices: plyMesh.indices
             )
-        case "3mf":
-            let parsed = try ThreeMFMeshLoader.load(from: url)
-            if unitMode == .auto {
-                let scale = parsed.unitToMeters
-                if abs(scale - 1.0) > 1e-12 {
-                    raw = RawGeometry(
-                        vertices: parsed.raw.vertices.map { $0 * scale },
-                        normals: parsed.raw.normals,
-                        colors: parsed.raw.colors,
-                        indices: parsed.raw.indices
-                    )
-                } else {
-                    raw = parsed.raw
-                }
-                effectiveUnitMode = .meters
-            } else {
-                raw = parsed.raw
-            }
-        case "glb":
-            raw = try GLBMeshLoader.load(from: url)
-        case "sldprt":
-            raw = try SLDPRTMeshLoader.parseSLDPRT(url: url)
-        case "catpart", "cgr":
-            raw = try CATPartMeshLoader.parseCATPart(url: url)
         case "usdz", "usd", "usda", "usdc", "obj", "stl":
             raw = try parseWithModelIO(url: url)
         default:
             throw NSError(
                 domain: "UniversalMeshLoader",
                 code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Unsupported 3D format '.\(ext)'. Use USDZ, GLB, OBJ, STL, PLY, 3MF, SLDPRT, CATPart, or CGR."]
+                userInfo: [NSLocalizedDescriptionKey: "Unsupported 3D format '.\(ext)'. Use USDZ, USD, OBJ, STL, or PLY, or supply custom geometry via MeshLockAligner.makePreparedMesh(...)."]
             )
         }
 
         return try normalizeAndBuildMesh(
             raw: raw,
             fileExtension: ext,
-            unitMode: effectiveUnitMode,
+            unitMode: unitMode,
             upAxisMode: upAxisMode,
-            device: device,
-            decimationThreshold: decimationThreshold,
-            decimationMaxTriangles: decimationMaxTriangles
+            device: device
         )
     }
 
     // MARK: - Normalization (Metric Z-up, XY-centered, Z = 0)
 
-    static func normalizeAndBuildMesh(
+    /// Rotate, scale to metres, XY-center, rest on Z = 0, and synthesize missing normals/colors.
+    public static func normalize(
         raw: RawGeometry,
-        fileExtension ext: String,
+        fileExtension ext: String = "",
         unitMode: CADUnitMode,
-        upAxisMode: CADUpAxisMode,
-        device: MTLDevice,
-        decimationThreshold: Int? = nil,
-        decimationMaxTriangles: Int = UniversalMeshLoader.decimationMaxTriangles
-    ) throws -> CADTrackingMesh {
+        upAxisMode: CADUpAxisMode
+    ) throws -> RawGeometry {
         guard !raw.vertices.isEmpty, raw.indices.count >= 3 else {
             throw NSError(domain: "UniversalMeshLoader", code: 2, userInfo: [NSLocalizedDescriptionKey: "Model contains no triangle geometry"])
         }
@@ -226,181 +200,33 @@ public enum UniversalMeshLoader {
             finalColors = [SIMD3<Float>](repeating: SIMD3<Float>(0.85, 0.86, 0.88), count: finalVerts.count)
         }
 
-        // Optional decimation guard: opt in by passing a finite `decimationThreshold`.
-        // Off by default; meshes are passed through untouched unless the caller requests it.
-        var meshVerts = finalVerts
-        var meshNormals = finalNormals
-        var meshColors = finalColors
-        var meshIndices = raw.indices
-        if let decimationThreshold, raw.indices.count / 3 > decimationThreshold {
-            let decimated = decimateQuadric(
-                vertices: finalVerts, normals: finalNormals, colors: finalColors,
-                indices: raw.indices, maxTriangles: decimationMaxTriangles
-            )
-            meshVerts = decimated.vertices
-            meshNormals = decimated.normals
-            meshColors = decimated.colors
-            meshIndices = decimated.indices
-        }
-
-        return try CADTrackingMesh(
-            vertices: meshVerts,
-            normals: meshNormals,
-            colors: meshColors,
-            indices: meshIndices,
-            device: device
+        return RawGeometry(
+            vertices: finalVerts,
+            normals: finalNormals,
+            colors: finalColors,
+            indices: raw.indices
         )
     }
 
-// MARK: - Quadric Edge-Collapse Decimation
-
-    /// Deterministic quadric-error-metric (QEM) decimation backed by meshoptimizer.
-    ///
-    /// Collapses edges in error order, preserving topology, borders, sharp creases and
-    /// the original vertex positions/normals/colors. Vertices are welded by identical
-    /// position/normal/color first so CAD triangle soups simplify as connected surfaces.
-    static func decimateQuadric(
-        vertices: [SIMD3<Float>],
-        normals: [SIMD3<Float>],
-        colors: [SIMD3<Float>],
-        indices: [UInt32],
-        maxTriangles: Int
-    ) -> RawGeometry {
-        let input = RawGeometry(vertices: vertices, normals: normals, colors: colors, indices: indices)
-        let inputTriangleCount = indices.count / 3
-        guard inputTriangleCount > maxTriangles, maxTriangles > 0, !vertices.isEmpty, indices.count >= 3 else {
-            return input
-        }
-
-        // Compact to referenced vertices as interleaved [pos xyz, normal xyz, color xyz],
-        // then weld binary-identical vertices. Imported GLB triangle soups can contain
-        // many duplicate/unreferenced corners; welding is required for meshoptimizer
-        // to recover adjacency across neighbouring triangles.
-        let floatStride = MemoryLayout<Float>.stride
-        let vertexFloats = 9
-        let vertexBytes = vertexFloats * floatStride
-        var oldToCompact = [Int32](repeating: -1, count: vertices.count)
-        var interleaved: [Float] = []
-        interleaved.reserveCapacity(min(vertices.count, indices.count) * vertexFloats)
-        var compactIndices: [UInt32] = []
-        compactIndices.reserveCapacity(indices.count)
-        var compactVertexCount = 0
-        let defaultNormal = SIMD3<Float>(0, 0, 1)
-        let defaultColor = SIMD3<Float>(0.85, 0.86, 0.88)
-
-        for rawIndex in indices {
-            let oldIndex = Int(rawIndex)
-            guard oldIndex < vertices.count else { return input }
-            var compact = oldToCompact[oldIndex]
-            if compact < 0 {
-                compact = Int32(compactVertexCount)
-                oldToCompact[oldIndex] = compact
-                compactVertexCount += 1
-                let p = vertices[oldIndex]
-                let n = oldIndex < normals.count ? normals[oldIndex] : defaultNormal
-                let c = oldIndex < colors.count ? colors[oldIndex] : defaultColor
-                interleaved.append(p.x); interleaved.append(p.y); interleaved.append(p.z)
-                interleaved.append(n.x); interleaved.append(n.y); interleaved.append(n.z)
-                interleaved.append(c.x); interleaved.append(c.y); interleaved.append(c.z)
-            }
-            compactIndices.append(UInt32(compact))
-        }
-        guard compactVertexCount > 0, compactIndices.count >= 3 else { return input }
-
-        var remap = [UInt32](repeating: 0, count: compactVertexCount)
-        var weldedIndices = [UInt32](repeating: 0, count: compactIndices.count)
-        var welded: [Float] = []
-        let uniqueVertexCount: Int = interleaved.withUnsafeBufferPointer { vertexPtr in
-            guard let vBase = vertexPtr.baseAddress else { return 0 }
-            return compactIndices.withUnsafeBufferPointer { indexPtr in
-                guard let iBase = indexPtr.baseAddress else { return 0 }
-                return remap.withUnsafeMutableBufferPointer { remapPtr in
-                    guard let rBase = remapPtr.baseAddress else { return 0 }
-                    return meshopt_generateVertexRemap(
-                        rBase, iBase, indexPtr.count, vBase, compactVertexCount, vertexBytes
-                    )
-                }
-            }
-        }
-        guard uniqueVertexCount > 0, uniqueVertexCount <= compactVertexCount else { return input }
-
-        welded = [Float](repeating: 0, count: uniqueVertexCount * vertexFloats)
-        interleaved.withUnsafeBufferPointer { src in
-            remap.withUnsafeBufferPointer { remapPtr in
-                welded.withUnsafeMutableBufferPointer { dst in
-                    guard let s = src.baseAddress, let r = remapPtr.baseAddress, let d = dst.baseAddress else { return }
-                    meshopt_remapVertexBuffer(d, s, compactVertexCount, vertexBytes, r)
-                }
-            }
-        }
-        compactIndices.withUnsafeBufferPointer { src in
-            remap.withUnsafeBufferPointer { remapPtr in
-                weldedIndices.withUnsafeMutableBufferPointer { dst in
-                    guard let s = src.baseAddress, let r = remapPtr.baseAddress, let d = dst.baseAddress else { return }
-                    meshopt_remapIndexBuffer(d, s, src.count, r)
-                }
-            }
-        }
-
-        let targetIndexCount = maxTriangles * 3
-        guard targetIndexCount < weldedIndices.count else { return input }
-
-        var simplified = [UInt32](repeating: 0, count: weldedIndices.count)
-        var resultError: Float = 0
-        let outputIndexCount: Int = welded.withUnsafeBufferPointer { vertexPtr in
-            weldedIndices.withUnsafeBufferPointer { inputPtr in
-                simplified.withUnsafeMutableBufferPointer { outputPtr in
-                    guard let vBase = vertexPtr.baseAddress,
-                          let iBase = inputPtr.baseAddress,
-                          let oBase = outputPtr.baseAddress else { return 0 }
-                    return meshopt_simplify(
-                        oBase,
-                        iBase,
-                        inputPtr.count,
-                        vBase,
-                        uniqueVertexCount,
-                        vertexBytes,
-                        targetIndexCount,
-                        0.02,
-                        UInt32(meshopt_SimplifyPermissive),
-                        &resultError
-                    )
-                }
-            }
-        }
-        guard outputIndexCount >= 3, outputIndexCount < weldedIndices.count else { return input }
-        let outputIndexLimit = outputIndexCount - (outputIndexCount % 3)
-
-        var weldedToOutput = [Int32](repeating: -1, count: uniqueVertexCount)
-        var outVertices: [SIMD3<Float>] = []
-        var outNormals: [SIMD3<Float>] = []
-        var outColors: [SIMD3<Float>] = []
-        var outIndices: [UInt32] = []
-        outVertices.reserveCapacity(min(uniqueVertexCount, outputIndexLimit / 2 + 1))
-        outNormals.reserveCapacity(outVertices.capacity)
-        outColors.reserveCapacity(outVertices.capacity)
-        outIndices.reserveCapacity(outputIndexLimit)
-
-        for i in 0..<outputIndexLimit {
-            let weldedIndex = Int(simplified[i])
-            guard weldedIndex < uniqueVertexCount else { continue }
-            var output = weldedToOutput[weldedIndex]
-            if output < 0 {
-                output = Int32(outVertices.count)
-                weldedToOutput[weldedIndex] = output
-                let b = weldedIndex * vertexFloats
-                outVertices.append(SIMD3<Float>(welded[b], welded[b + 1], welded[b + 2]))
-                outNormals.append(SIMD3<Float>(welded[b + 3], welded[b + 4], welded[b + 5]))
-                outColors.append(SIMD3<Float>(welded[b + 6], welded[b + 7], welded[b + 8]))
-            }
-            outIndices.append(UInt32(output))
-        }
-        guard outIndices.count >= 3 else { return input }
-        return RawGeometry(
-            vertices: outVertices,
-            normals: outNormals,
-            colors: outColors,
-            indices: outIndices
+    public static func normalizeAndBuildMesh(
+        raw: RawGeometry,
+        fileExtension ext: String = "",
+        unitMode: CADUnitMode,
+        upAxisMode: CADUpAxisMode,
+        device: MTLDevice
+    ) throws -> CADTrackingMesh {
+        let normalized = try normalize(
+            raw: raw,
+            fileExtension: ext,
+            unitMode: unitMode,
+            upAxisMode: upAxisMode
+        )
+        return try CADTrackingMesh(
+            vertices: normalized.vertices,
+            normals: normalized.normals,
+            colors: normalized.colors,
+            indices: normalized.indices,
+            device: device
         )
     }
 

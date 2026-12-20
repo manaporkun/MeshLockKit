@@ -79,10 +79,10 @@ public final class MeshLockAligner: @unchecked Sendable {
 
     // MARK: - CAD Loading
 
-    /// Load any supported 3D file (USDZ/USD/GLB/OBJ/STL/PLY/SLDPRT/CATPart/CGR), normalize it into the
+    /// Load any supported 3D file (USDZ/USD/OBJ/STL/PLY), normalize it into the
     /// canonical metric Z-up frame, and (re)build the DINOv2 template bank.
-    /// Meshes pass through untouched by default; set `MeshLockConfig.meshDecimationEnabled`
-    /// to opt in to quadric decimation using the active `presetSpec` cap.
+    /// For other formats or custom geometry pipelines, call `makePreparedMesh(...)`
+    /// followed by `loadPreparedMesh(_:templates:)`.
     @discardableResult
     public func loadCAD(
         from url: URL,
@@ -93,16 +93,11 @@ public final class MeshLockAligner: @unchecked Sendable {
         pipelineLock.lock()
         defer { pipelineLock.unlock() }
         let t0 = CFAbsoluteTimeGetCurrent()
-        let decimationThreshold: Int? = configuration.meshDecimationEnabled
-            ? presetSpec.meshDecimationThreshold
-            : nil
         let mesh = try UniversalMeshLoader.loadTrackingMesh(
             from: url,
             unitMode: unitMode,
             upAxisMode: upAxisMode,
-            device: device,
-            decimationThreshold: decimationThreshold,
-            decimationMaxTriangles: presetSpec.meshDecimationMaxTriangles
+            device: device
         )
         let parseMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         let resolvedTemplates = consumePendingTemplateSource(or: templates)

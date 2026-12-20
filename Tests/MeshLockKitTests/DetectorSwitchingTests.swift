@@ -1,4 +1,5 @@
 import Metal
+import simd
 import XCTest
 @testable import MeshLockKit
 
@@ -15,12 +16,28 @@ final class DetectorSwitchingTests: XCTestCase {
         )
     }
 
-    private func catPartURL() throws -> URL {
-        guard let path = ProcessInfo.processInfo.environment["MESHLOCK_TEST_CATPART"],
-              FileManager.default.fileExists(atPath: path) else {
-            throw XCTSkip("Optional local CATPart fixture not set via MESHLOCK_TEST_CATPART")
+    private func loadTestMesh(on aligner: MeshLockAligner) throws {
+        if let path = ProcessInfo.processInfo.environment["MESHLOCK_TEST_CAD"],
+           FileManager.default.fileExists(atPath: path) {
+            _ = try aligner.loadCAD(from: URL(fileURLWithPath: path), unitMode: .auto, upAxisMode: .auto)
+            return
         }
-        return URL(fileURLWithPath: path)
+        // Fallback: synthetic 100 mm metric Z-up cube via makePreparedMesh.
+        let lo = SIMD3<Float>(-0.05, -0.05, 0.0)
+        let hi = SIMD3<Float>(0.05, 0.05, 0.10)
+        let verts: [SIMD3<Float>] = [
+            SIMD3(lo.x, lo.y, lo.z), SIMD3(hi.x, lo.y, lo.z), SIMD3(hi.x, hi.y, lo.z), SIMD3(lo.x, hi.y, lo.z),
+            SIMD3(lo.x, lo.y, hi.z), SIMD3(hi.x, lo.y, hi.z), SIMD3(hi.x, hi.y, hi.z), SIMD3(lo.x, hi.y, hi.z),
+        ]
+        let normals = verts.map { simd_normalize($0 - SIMD3<Float>(0, 0, 0.05)) }
+        let colors = [SIMD3<Float>](repeating: SIMD3<Float>(0.85, 0.86, 0.88), count: verts.count)
+        let indices: [UInt32] = [
+            0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6,
+            0, 4, 5, 0, 5, 1, 1, 5, 6, 1, 6, 2,
+            2, 6, 7, 2, 7, 3, 3, 7, 4, 3, 4, 0,
+        ]
+        let mesh = try aligner.makePreparedMesh(vertices: verts, normals: normals, colors: colors, indices: indices)
+        try aligner.loadPreparedMesh(mesh)
     }
 
     private func stagedCoreMLDirectory() throws -> URL {
@@ -114,7 +131,6 @@ final class DetectorSwitchingTests: XCTestCase {
 
     func testSwitchDetectorRollbackRestoresPreviousCustomDirectoryIfModelsPresent() throws {
         let coreMLDir = try stagedCoreMLDirectory()
-        let catPart = try catPartURL()
         let bogusConfigDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("meshlock-bogus-config-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: bogusConfigDir) }
@@ -125,7 +141,7 @@ final class DetectorSwitchingTests: XCTestCase {
         try aligner.switchDetector(named: "DINOv2Small", in: coreMLDir)
         XCTAssertEqual(aligner.activeDetectorDirectoryForTesting, coreMLDir)
 
-        _ = try aligner.loadCAD(from: catPart, unitMode: .auto, upAxisMode: .auto)
+        try loadTestMesh(on: aligner)
         XCTAssertEqual(aligner.activeDetectorName, "DINOv2Small")
         XCTAssertEqual(aligner.activeDetectorDescriptorDim, 384)
 
@@ -148,9 +164,8 @@ final class DetectorSwitchingTests: XCTestCase {
 
     func testSwitchDetectorRejectsNonexistentModelAndKeepsPriorState() throws {
         let coreMLDir = try stagedCoreMLDirectory()
-        let catPart = try catPartURL()
         let aligner = try makeAligner(coreMLDirectory: coreMLDir)
-        _ = try aligner.loadCAD(from: catPart, unitMode: .auto, upAxisMode: .auto)
+        try loadTestMesh(on: aligner)
         XCTAssertEqual(aligner.activeDetectorName, "DINOv2Small")
         XCTAssertEqual(aligner.activeDetectorDescriptorDim, 384)
 
@@ -167,9 +182,8 @@ final class DetectorSwitchingTests: XCTestCase {
 
     func testLiveDetectorSwitchingAcrossStagedBundlesIfPresent() throws {
         let coreMLDir = try stagedCoreMLDirectory()
-        let catPart = try catPartURL()
         let aligner = try makeAligner(coreMLDirectory: coreMLDir)
-        _ = try aligner.loadCAD(from: catPart, unitMode: .auto, upAxisMode: .auto)
+        try loadTestMesh(on: aligner)
 
         let sequence: [(name: String, dim: Int)] = [
             ("DINOv2Small", 384),

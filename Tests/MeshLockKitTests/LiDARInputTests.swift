@@ -39,13 +39,11 @@ final class LiDARInputTests: XCTestCase {
 
     func testDetectionRequiresAFinitePeakAfterZoom() {
         let config = MeshLockConfig()
-        XCTAssertFalse(config.meshDecimationEnabled)
         XCTAssertFalse(config.acceptsDetection(peak: 0.235))
         XCTAssertTrue(config.acceptsDetection(peak: 0.253))
         XCTAssertFalse(config.acceptsDetection(peak: .nan))
         XCTAssertFalse(config.acceptsDetection(peak: .infinity))
         XCTAssertTrue(MeshLockConfig(minimumDetectionScore: 0.2).acceptsDetection(peak: 0.2))
-        XCTAssertTrue(MeshLockConfig(meshDecimationEnabled: true).meshDecimationEnabled)
     }
 
     func testNativeLiDAR() throws {
@@ -93,17 +91,17 @@ final class LiDARInputTests: XCTestCase {
     func testDevicePerformancePresetResolution() {
         let lowRAM = DevicePerformancePreset.auto.resolvedSpec(physicalMemoryBytes: 4_000_000_000)
         XCTAssertEqual(lowRAM.resolvedPreset, .lite)
-        XCTAssertEqual(lowRAM.meshDecimationMaxTriangles, 15_000)
+        XCTAssertEqual(lowRAM.burstPolishFrames, 2)
         XCTAssertEqual(lowRAM.defaultRegistrationSpeed, .fast)
 
         let midRAM = DevicePerformancePreset.auto.resolvedSpec(physicalMemoryBytes: 6_000_000_000)
         XCTAssertEqual(midRAM.resolvedPreset, .balanced)
-        XCTAssertEqual(midRAM.meshDecimationMaxTriangles, 25_000)
+        XCTAssertEqual(midRAM.burstPolishFrames, 3)
         XCTAssertEqual(midRAM.defaultRegistrationSpeed, .fast)
 
         let highRAM = DevicePerformancePreset.auto.resolvedSpec(physicalMemoryBytes: 16_000_000_000)
         XCTAssertEqual(highRAM.resolvedPreset, .pro)
-        XCTAssertEqual(highRAM.meshDecimationMaxTriangles, 40_000)
+        XCTAssertEqual(highRAM.burstPolishFrames, 3)
         XCTAssertEqual(highRAM.defaultRegistrationSpeed, .fast)
     }
 }

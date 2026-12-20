@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(meshlock_core VERSION 1.3.0 LANGUAGES C)
+project(meshlock_core VERSION 2.0.0 LANGUAGES C)
 
 # Zero-dependency C99 core: builds static + shared libmeshlock and tests.
 set(CMAKE_C_STANDARD 99)
