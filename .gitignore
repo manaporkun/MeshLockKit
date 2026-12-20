@@ -1,0 +1,14 @@
+# SwiftPM / Xcode build artifacts
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+
+# CMake build directories
+build/
+
+# macOS / editor noise
+.DS_Store
+*.swp
+*~

@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  c99-core:
+    name: C99 Core (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & build (CMake Release)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+
+      - name: Run CTest (335 checks)
+        run: ctest --test-dir build --output-on-failure --no-tests=error
+
+      - name: Build & run with ASan + UBSan (strict C99 -Werror)
+        run: |
+          clang -std=c99 -O1 -g -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Icore/include core/src/*.c core/tests/test_core.c -lm -o build/test_core_san
+          ./build/test_core_san
+
+      - name: Verify C++17 header compatibility
+        run: |
+          printf '#include "meshlock.h"\nint main() { return (MLK_ABI_VERSION > 0) ? 0 : 1; }\n' > build/check_cpp.cpp
+          clang++ -std=c++17 -Wall -Wextra -Werror -Icore/include -fsyntax-only build/check_cpp.cpp
+
+  swiftpm:
+    name: SwiftPM MeshLockKit (macOS 15)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select latest installed Xcode
+        run: |
+          latest="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -n "$latest" ]; then sudo xcode-select -s "$latest/Contents/Developer"; fi
+          xcodebuild -version
+          swift --version
+
+      - name: Run MeshLockKit tests (release)
+        run: swift test -c release
