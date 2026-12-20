@@ -16,6 +16,7 @@ final class AlignModel: ObservableObject {
     @Published var status = "Starting camera…"
     @Published var grade: LockConfidenceGrade?
     @Published var isWorking = false
+    @Published var isCADLoaded = false
     let missingLiDAR = !ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
     let arView = ARView(frame: .zero, cameraMode: .ar, automaticallyConfigureSession: false)
     private(set) var aligner: MeshLockAligner?
@@ -25,7 +26,10 @@ final class AlignModel: ObservableObject {
     init() {
         let configuration = ARWorldTrackingConfiguration.makeMeshLockConfiguration()
         arView.session.run(configuration, options: [.resetTracking, .removeExistingAnchors])
-        if missingLiDAR { status = "LiDAR required — sceneDepth is unavailable on this device." }
+        if missingLiDAR {
+            status = "LiDAR required — sceneDepth is unavailable on this device."
+            return
+        }
         do {
             let aligner = try MeshLockAligner(configuration: MeshLockConfig())
             self.aligner = aligner
@@ -42,7 +46,10 @@ final class AlignModel: ObservableObject {
         worker.async { [weak self] in
             do {
                 try aligner.loadCAD(from: url)
-                Task { @MainActor in self?.status = "CAD loaded — point at the part and tap Align CAD." }
+                Task { @MainActor in
+                    self?.isCADLoaded = true
+                    self?.status = "CAD loaded — point at the part and tap Align CAD."
+                }
             } catch {
                 Task { @MainActor in self?.status = "CAD load failed: \(error.localizedDescription)" }
             }
@@ -131,21 +138,24 @@ struct ContentView: View {
                 HStack(spacing: 8) {
                     Circle().fill(banner.tint).frame(width: 10, height: 10)
                     Text(banner.text).font(.caption.bold()).foregroundStyle(banner.tint)
-                    Text(model.status).font(.footnote).lineLimit(2)
+                    Text(model.status).font(.footnote).foregroundStyle(.white).lineLimit(2)
                     Spacer(minLength: 0)
                 }
                 .padding(12)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 16))
                 Spacer()
                 Button(action: model.align) {
                     Text(model.isWorking ? "Aligning…" : "Align CAD")
-                        .font(.headline).padding(.horizontal, 28).padding(.vertical, 14)
-                        .background(.ultraThinMaterial, in: Capsule())
+                        .font(.headline).foregroundStyle(.black)
+                        .padding(.horizontal, 28).padding(.vertical, 14)
+                        .background(Color.yellow, in: Capsule())
                 }
-                .disabled(model.isWorking || model.aligner == nil)
+                .opacity((model.isWorking || !model.isCADLoaded || model.missingLiDAR) ? 0.45 : 1.0)
+                .disabled(model.isWorking || !model.isCADLoaded || model.missingLiDAR)
             }
             .padding()
         }
+        .preferredColorScheme(.dark)
     }
 }
 
