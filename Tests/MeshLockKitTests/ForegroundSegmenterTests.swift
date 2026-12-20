@@ -340,18 +340,17 @@ final class ForegroundSegmenterTests: XCTestCase {
         )
 
         // All-foreground mask (255) vs all-desk background mask (0) at exact depth match
-        renderer.setForegroundMask(ForegroundSegmentationResult(
+        let fgFrame = renderer.withForegroundMask(ForegroundSegmentationResult(
             width: 2, height: 2, mask: [255, 255, 255, 255],
             supportPlaneHeight: nil, foregroundCenterCam: nil, foregroundPixelCount: 16, elapsedMs: 0
-        ))
-        let fgRank = try renderer.searchTranslations(frame: frame, seed: SIMD3(0, 0, 0.5), radius: 0.1, count: 1)[0].w
+        ), on: frame)
+        let fgRank = try renderer.searchTranslations(frame: fgFrame, seed: SIMD3(0, 0, 0.5), radius: 0.1, count: 1)[0].w
 
-        renderer.setForegroundMask(ForegroundSegmentationResult(
+        let bgFrame = renderer.withForegroundMask(ForegroundSegmentationResult(
             width: 2, height: 2, mask: [0, 0, 0, 0],
             supportPlaneHeight: nil, foregroundCenterCam: nil, foregroundPixelCount: 16, elapsedMs: 0
-        ))
-        let bgRank = try renderer.searchTranslations(frame: frame, seed: SIMD3(0, 0, 0.5), radius: 0.1, count: 1)[0].w
-        renderer.setForegroundMask(nil)
+        ), on: frame)
+        let bgRank = try renderer.searchTranslations(frame: bgFrame, seed: SIMD3(0, 0, 0.5), radius: 0.1, count: 1)[0].w
 
         XCTAssertGreaterThan(fgRank, bgRank * 3.0, "Foreground mask must strongly prefer foreground over desk/background pixels")
     }

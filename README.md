@@ -10,6 +10,10 @@ On-device 6DoF CAD pose initialization for Apple platforms, paired with a zero-d
 
 Given any supported CAD mesh and a synchronized RGB + metric LiDAR frame, `MeshLockKit` estimates the camera-relative 6DoF pose (`T_cv_cam_from_cad`) and returns a heuristic `LockConfidenceGrade` (`.trackerReady`, `.marginal`, or `.rejected`) so your host app or downstream tracker can decide whether to lock, ask for another view, or wait.
 
+## Demo
+
+[![MeshLockKit — Automatic CAD Alignment (0:46)](https://i.ytimg.com/vi/nz-kZ_q8xp0/maxresdefault.jpg)](https://youtu.be/nz-kZ_q8xp0)
+
 ## Capabilities
 
 - **Universal CAD ingestion:** `.usdz`/`.usd`, `.glb`, `.obj`, `.stl`, `.3mf`, `.ply`, plus display-mesh extraction from SolidWorks `.sldprt` and CATIA V5 `.catpart`/`.cgr`, with metric Z-up normalization and opt-in QEM mesh decimation (`CMeshOptimizer` / `meshoptimizer`).

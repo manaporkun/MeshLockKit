@@ -275,4 +275,34 @@ public enum PoseMath {
         }
         return rotations
     }
+
+    /// True when `candidate` stays within the translation and rotation envelope of
+    /// `reference`, measured at the object center encoded in the pose origin
+    /// (`MeshLockAligner` passes poses centered on `mesh.modelCenter`).
+    public static func isLocallyConsistent(
+        candidate: simd_float4x4,
+        reference: simd_float4x4,
+        objectDiameter: Float,
+        maxTranslationMeters: Float,
+        maxRotationDegrees: Float
+    ) -> Bool {
+        guard objectDiameter.isFinite, objectDiameter >= 0 else { return false }
+        let candidateCenter = candidate.columns.3
+        let referenceCenter = reference.columns.3
+        guard candidateCenter.x.isFinite, candidateCenter.y.isFinite, candidateCenter.z.isFinite,
+              referenceCenter.x.isFinite, referenceCenter.y.isFinite, referenceCenter.z.isFinite,
+              simd_distance(
+                  SIMD3(candidateCenter.x, candidateCenter.y, candidateCenter.z),
+                  SIMD3(referenceCenter.x, referenceCenter.y, referenceCenter.z)
+              ) <= maxTranslationMeters else {
+            return false
+        }
+        let relative = reference.transpose * candidate
+        let cosine = simd_clamp(
+            (relative[0][0] + relative[1][1] + relative[2][2] - 1) * 0.5,
+            -1,
+            1
+        )
+        return acos(cosine) <= maxRotationDegrees * Float.pi / 180
+    }
 }
