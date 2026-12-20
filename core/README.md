@@ -1,25 +1,20 @@
 # libmeshlock — zero-dependency C99 CAD pre-alignment core
 
-MeshLock SDK version **1.3.0** (`sdk/VERSION`). Live capture requires
+MeshLockKit SDK version **1.3.0** (`VERSION`). Live capture requires
 synchronized RGB and metric LiDAR depth. The portable core can also process
 recorded LiDAR frames and synthetic benchmark data.
 
-`libmeshlock` is the portable C99 math engine behind this repo's on-device CAD
+`libmeshlock` is the portable C99 math engine behind MeshLockKit's on-device CAD
 pre-alignment pipeline (DINOv2 CAD detection + NVIDIA FoundationPose
 refinement/scoring), extracted as a clean library with a single public header,
 [`include/meshlock.h`](include/meshlock.h). The same translation units run on
 macOS/iOS, Linux, Windows, Android (NDK/JNI), Unity (C# P/Invoke) and Unreal —
 no dependencies beyond the C standard library and libm.
 
-Every formula is an exact port of the verified reference pipeline
-(FoundationPose/CoreML tensor contract, the Python benchmark, and the
-Apple Swift/Metal engine), checked two ways: 335 hand-derived unit
-assertions (`tests/test_core.c`) and a ctypes parity harness against the
-Python bench in the source repository (rotation bank ≤0.02°,
-re-rank scores ≤3e-8, rasterizer bit-identical, pack ≤1.1e-6).
-
-Paths such as `benchmarks/` and `tools/` mentioned below refer to the
-source monorepo and are not part of the SDK release archive.
+Every formula is an exact port of the verified reference pipeline, checked with
+335 hand-derived unit assertions (`tests/test_core.c`) and reference numerical
+parity tests (rotation bank ≤0.02°, re-rank scores ≤3e-8, bit-identical CPU
+rasterization, crop packing ≤1.1e-6).
 
 ## What is (and is not) in the core
 
@@ -28,12 +23,11 @@ source monorepo and are not part of the SDK release archive.
 The C99 library is the portable, zero-dependency math/rasterizer/re-rank/
 detector core described in the table below. The full Apple-platform
 production pipeline lives in the Swift `MeshLockKit` package
-(`sdk/Sources/MeshLockKit/`), which adds the Metal rasterizer
+(`Sources/MeshLockKit/`), which adds the Metal rasterizer
 (`CropRasterizer.metal` / `MetalCropRenderer`), `HalfTurnDepth`,
 `SilhouetteEdgePolish`, and `MultiViewAlignment`, along with CoreML model
-orchestration and ARKit integration. Use the C99 core for cross-platform
-integration and reference parity; use `MeshLockKit` directly on Apple
-platforms for the complete pipeline.
+orchestration. Use the C99 core for cross-platform integration and reference
+parity; use `MeshLockKit` directly on Apple platforms for the complete pipeline.
 
 In the core — everything except the neural networks themselves:
 
@@ -48,43 +42,27 @@ In the core — everything except the neural networks themselves:
 
 Not in the core — the four neural models. Run them with whatever runtime
 your platform already has (CoreML on Apple, ONNX Runtime / NNAPI /
-DirectML / TensorRT elsewhere, Unity Sentis, Unreal NNE), exported from
-this repo:
-
-```bash
-# FoundationPose (Apple CoreML / NOML pinned Hugging Face ONNX release):
-#   tools/export/export_foundationpose_onnx.py
-# DINOv2 (Apple CoreML, Apache-2.0):
-#   tools/export/export_dinov2_coreml.py
-# ONNX:   tools/export/export_onnx.py  (dynamic batch B / N, FP32)
-python tools/export/export_onnx.py --out-dir .fp-cache/onnx --verify
-# -> DINOv2SmallReg.onnx, FoundationPoseRefine.onnx,
-#    FoundationPoseScoreFeature.onnx, FoundationPoseScoreCross.onnx
-```
-
-The legacy `tools/export/export_coreml.py` PyTorch checkpoint exporter is an
-optional research/evaluation path; the primary FoundationPose exporter is
-`tools/export/export_foundationpose_onnx.py`.
+DirectML / TensorRT elsewhere, Unity Sentis, Unreal NNE). See
+[`docs/MODELS.md`](../docs/MODELS.md) for the exact tensor names, shapes, and
+upstream model links.
 
 ### ⚠️ Weight licensing boundary (read before shipping)
 
 This library contains **no weights**, and exported weight bundles must
-never be committed to this repo (`.fp-cache/` is gitignored):
+never be committed to this repo:
 
 - **DINOv2-Small-Reg4** (`DINOv2SmallReg.onnx` / `.mlpackage`): Meta AI,
   **Apache-2.0** — commercial use and redistribution are fine with the
   license + NOTICE attached.
-- **FoundationPose RefineNet / ScoreNet**. Export from NVIDIA's pinned
+- **FoundationPose RefineNet / ScoreNet**. Convert from NVIDIA's pinned
   [Hugging Face ONNX release](https://huggingface.co/nvidia/foundationpose/tree/18d8309afc9790cddc03a1d50bc69954dc058693)
-  with the primary `tools/export/export_foundationpose_onnx.py` exporter.
-  That release is under the [NVIDIA Open Model License (NOML)](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/),
+  (see [`docs/MODELS.md`](../docs/MODELS.md)). That release is under the
+  [NVIDIA Open Model License (NOML)](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/),
   which NVIDIA describes as commercially usable subject to its terms.
   When redistributing the ONNX models or their Core ML conversions, include
   the NOML agreement and a `Notice` text file with the attribution "Licensed
-  by NVIDIA Corporation under the NVIDIA Open Model License". The optional
-  legacy PyTorch research path (`tools/export/export_coreml.py`) is for
-  evaluation only; commercial rights for those exact checkpoints remain
-  unverified. See `THIRD_PARTY_LICENSES.md` in the SDK archive.
+  by NVIDIA Corporation under the NVIDIA Open Model License". See
+  [`THIRD_PARTY_LICENSES.md`](../THIRD_PARTY_LICENSES.md).
 
 ## Conventions
 
@@ -94,10 +72,9 @@ never be committed to this repo (`.fp-cache/` is gitignored):
 - SE(3) twists use `[vx, vy, vz, wx, wy, wz]`; the tracker applies left
   perturbations (`T_new = exp(delta) * T`) and combines 1D image-edge
   residuals with robust metric point-to-plane LiDAR constraints.
-- FoundationPose poses live in the **bbox-centred mesh frame**
-  (CONTRACT.md §2): centre your mesh once at load
-  (`v -= (min+max)/2`), and convert back to the original CAD frame only
-  at your API boundary.
+- FoundationPose poses live in the **bbox-centred mesh frame**: centre your
+  mesh once at load (`v -= (min+max)/2`), and convert back to the original CAD
+  frame only at your API boundary.
 - All buffers are caller-owned; functions are re-entrant and thread-safe.
   Versioned input structs carry a `struct_size` first field
   (`sizeof(...)`); check `mlk_abi_version()` against `MLK_ABI_VERSION`
@@ -105,8 +82,8 @@ never be committed to this repo (`.fp-cache/` is gitignored):
 
 ## Build
 
-Run these commands from the SDK package root (`sdk/` in the monorepo, or the extracted
-archive root; from the monorepo root, use `sdk/core` instead of `core`).
+Run these commands from the repository root (`core/` is also wired into the
+root `CMakeLists.txt`).
 
 ```bash
 # macOS / Linux
@@ -141,7 +118,7 @@ cmake -S core -B core/build-ios -DCMAKE_SYSTEM_NAME=iOS \
 ## Pipeline walkthrough (C)
 
 One registration, end to end. Neural calls are shown as comments — wire
-them to CoreML/ONNX Runtime tensors with the names in CONTRACT.md §1.
+them to CoreML/ONNX Runtime tensors with the names in [`docs/MODELS.md`](../docs/MODELS.md).
 
 ```c
 #include "meshlock.h"
@@ -260,24 +237,22 @@ API) running the four exported `.onnx` graphs.
 
 ## Unreal
 
-Add the four `.c` files (or the prebuilt static library) to a module,
+Add the five `.c` files (or the prebuilt static library) to a module,
 `#include "meshlock.h"`, and call it directly — the header is
 `extern "C"`-safe from C++. Run the graphs through NNE/ONNX Runtime.
 
 ## Notes on exactness
 
-- `mlk_pack_crop_pair` matches `virtual_bench` `pack_crops` (floor-sampled
-  RGB, nearest depth). The iOS Metal packer bilinear-filters RGB instead
-  (CONTRACT.md §6.1); both feed the identical normalization/masking
-  contract (`z_invalid`, per-component `|norm| >= 2 → 0`).
+- `mlk_pack_crop_pair` uses floor-sampled RGB and nearest depth; the Apple Metal
+  packer bilinear-filters RGB instead. Both implement the identical
+  normalization and masking contract (`z_invalid`, per-component `|norm| >= 2 → 0`).
 - `mlk_detect_seeds_from_heatmap` starts from a precomputed contrastive
   heatmap aligned with the depth image. Display-rotation remapping and
   the optional second zoomed DINOv2 pass stay host-side; for a zoom pass,
   set `crop_u0..v1` to the normalized zoom rect.
-- The software rasterizer is the reference CPU path (bit-identical to
-  `fast_rasterizer.c`). GPU hosts may keep their own rasterizer and still
-  use `mlk_pack_crop_pair` — its inputs are just the rendered HWC
-  color/XYZ buffers.
+- The software rasterizer is the reference CPU path. GPU hosts may keep their
+  own rasterizer and still use `mlk_pack_crop_pair` — its inputs are just the
+  rendered HWC color/XYZ buffers.
 
 ## Layout
 
@@ -293,7 +268,5 @@ core/
   CMakeLists.txt           <- static + shared libmeshlock, install rules
 ```
 
-The Apple SwiftPM package (`Sources/MeshLockKit/` in this SDK) consumes the
-same contracts. Optional live-tracking/guided-seed helpers live in the separate
-`packages/MeshLockTracking` companion package in the source monorepo; neither
-the companion nor the ARKit reference app is part of the SDK release archive.
+The Apple SwiftPM package (`Sources/MeshLockKit/`) consumes the same coordinate
+and tensor contracts.
