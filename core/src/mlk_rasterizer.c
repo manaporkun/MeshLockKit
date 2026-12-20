@@ -8,6 +8,27 @@
 #include <stdlib.h>
 #include <string.h>
 
+static int finite_floats(const float *v, int n) {
+    int i;
+    for (i = 0; i < n; i++) {
+        if (!isfinite(v[i])) return 0;
+    }
+    return 1;
+}
+
+/* Cast after clamping to an inclusive int range; non-finite input maps to lo. */
+static int safe_floor_int(float x, int lo, int hi) {
+    if (!isfinite(x) || x <= (float)lo) return lo;
+    if (x >= (float)hi) return hi;
+    return (int)floorf(x);
+}
+
+static int safe_ceil_int(float x, int lo, int hi) {
+    if (!isfinite(x) || x <= (float)lo) return lo;
+    if (x >= (float)hi) return hi;
+    return (int)ceilf(x);
+}
+
 mlk_status mlk_rasterize_batch(const mlk_mesh_view *mesh, int batch,
                                const float *poses, const mlk_intrinsics *K,
                                const float *render_bboxes, int out_h, int out_w,
@@ -18,10 +39,17 @@ mlk_status mlk_rasterize_batch(const mlk_mesh_view *mesh, int batch,
     const float w_amb = 0.8f, w_diff = 0.5f;
 
     if (!mesh || !poses || !K || !render_bboxes || !out_color || !out_xyz ||
+        mesh->struct_size != sizeof(*mesh) ||
         batch < 1 || out_h < 1 || out_w < 1 ||
         mesh->vertex_count < 1 || mesh->face_count < 0 || !mesh->vertices ||
         !mesh->normals || !mesh->colors || (mesh->face_count > 0 && !mesh->faces)) {
         return MLK_ERR_INVALID_ARG;
+    }
+    for (b = 0; b < batch; b++) {
+        if (!finite_floats(poses + (size_t)b * 16, 12) ||
+            !finite_floats(render_bboxes + (size_t)b * 4, 4)) {
+            return MLK_ERR_INVALID_ARG;
+        }
     }
     n_verts = mesh->vertex_count;
     n_faces = mesh->face_count;
@@ -55,7 +83,7 @@ mlk_status mlk_rasterize_batch(const mlk_mesh_view *mesh, int batch,
         memset(xyz_b, 0, pix_count * 3 * sizeof(float));
         for (p = 0; p < pix_count; p++) zbuf[p] = 1e30f;
 
-        if (!isfinite(tx) || !isfinite(ty) || !isfinite(tz) || tz <= 0.02f || tz > 20.0f) {
+        if (tz <= 0.02f || tz > 20.0f) {
             continue;
         }
 
@@ -108,20 +136,24 @@ mlk_status mlk_rasterize_batch(const mlk_mesh_view *mesh, int batch,
             x1 = scr[i1 * 2 + 0]; y1 = scr[i1 * 2 + 1];
             x2 = scr[i2 * 2 + 0]; y2 = scr[i2 * 2 + 1];
             area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
-            if (fabsf(area) < 1e-7f) continue;
+            if (!isfinite(area) || fabsf(area) < 1e-7f) continue;
             inv_area = 1.0f / area;
             fx_min = fminf(x0, fminf(x1, x2));
             fx_max = fmaxf(x0, fmaxf(x1, x2));
             fy_min = fminf(y0, fminf(y1, y2));
             fy_max = fmaxf(y0, fmaxf(y1, y2));
+            if (!isfinite(fx_min) || !isfinite(fx_max) ||
+                !isfinite(fy_min) || !isfinite(fy_max)) {
+                continue;
+            }
             if (fx_max < 0.0f || fy_max < 0.0f || fx_min >= (float)out_w ||
                 fy_min >= (float)out_h) {
                 continue;
             }
-            min_x = (int)floorf(fx_min); if (min_x < 0) min_x = 0;
-            max_x = (int)ceilf(fx_max);  if (max_x >= out_w) max_x = out_w - 1;
-            min_y = (int)floorf(fy_min); if (min_y < 0) min_y = 0;
-            max_y = (int)ceilf(fy_max);  if (max_y >= out_h) max_y = out_h - 1;
+            min_x = safe_floor_int(fx_min, 0, out_w - 1);
+            max_x = safe_ceil_int(fx_max, 0, out_w - 1);
+            min_y = safe_floor_int(fy_min, 0, out_h - 1);
+            max_y = safe_ceil_int(fy_max, 0, out_h - 1);
             iz0 = 1.0f / z0; iz1 = 1.0f / z1; iz2 = 1.0f / z2;
             for (py = min_y; py <= max_y; py++) {
                 float pcy = (float)py + 0.5f;
@@ -181,8 +213,21 @@ mlk_status mlk_pack_crop_pair(int batch, const float *rendered_color,
     if (!rendered_color || !rendered_xyz || !obs_rgb || !obs_depth || !poses ||
         !windows || !K || !out_render_input || !out_obs_input || batch < 1 ||
         obs_w < 1 || obs_h < 1 || depth_w < 1 || depth_h < 1 ||
-        !(mesh_diameter > 0.0f) || K->fx == 0.0f || K->fy == 0.0f) {
+        !isfinite(mesh_diameter) || !(mesh_diameter > 0.0f) ||
+        !isfinite(z_invalid) ||
+        !isfinite(K->fx) || !isfinite(K->fy) ||
+        !isfinite(K->cx) || !isfinite(K->cy) ||
+        !(K->fx > 0.0f) || !(K->fy > 0.0f)) {
         return MLK_ERR_INVALID_ARG;
+    }
+    for (b = 0; b < batch; b++) {
+        const mlk_crop_window *w = windows + b;
+        if (!finite_floats(poses + (size_t)b * 16, 16) ||
+            !isfinite(w->left) || !isfinite(w->top) ||
+            !isfinite(w->right) || !isfinite(w->bottom) ||
+            !finite_floats(w->render_bbox, 4)) {
+            return MLK_ERR_INVALID_ARG;
+        }
     }
     inv_r = 2.0f / mesh_diameter;
     z_floor = z_invalid > 0.06f ? z_invalid : 0.06f;
@@ -205,7 +250,7 @@ mlk_status mlk_pack_crop_pair(int batch, const float *rendered_color,
                 float u, v;
                 /* Rendered A: RGB verbatim; XYZ shifted/scaled + masked. */
                 for (c = 0; c < 3; c++) rout[(size_t)c * plane + idx] = rc[idx * 3 + c];
-                if (raw_z < z_invalid) {
+                if (!isfinite(raw_z) || raw_z < z_invalid) {
                     rout[3 * plane + idx] = 0.0f;
                     rout[4 * plane + idx] = 0.0f;
                     rout[5 * plane + idx] = 0.0f;
@@ -217,9 +262,11 @@ mlk_status mlk_pack_crop_pair(int batch, const float *rendered_color,
                 /* Observed B (bench pack_crops sampling). */
                 u = left + ((float)x + 0.5f) * span_x;
                 v = top + ((float)y + 0.5f) * span_y;
-                if (u >= 0.0f && u < (float)obs_w && v >= 0.0f && v < (float)obs_h) {
-                    int iu = (int)floorf(u); if (iu > obs_w - 1) iu = obs_w - 1;
-                    int iv = (int)floorf(v); if (iv > obs_h - 1) iv = obs_h - 1;
+                if (isfinite(u) && isfinite(v) &&
+                    u >= 0.0f && u < (float)obs_w &&
+                    v >= 0.0f && v < (float)obs_h) {
+                    int iu = safe_floor_int(u, 0, obs_w - 1);
+                    int iv = safe_floor_int(v, 0, obs_h - 1);
                     const float *px = obs_rgb + ((size_t)iv * (size_t)obs_w + (size_t)iu) * 3;
                     for (c = 0; c < 3; c++) oout[(size_t)c * plane + idx] = px[c];
                 } else {
@@ -228,17 +275,25 @@ mlk_status mlk_pack_crop_pair(int batch, const float *rendered_color,
                 oout[3 * plane + idx] = 0.0f;
                 oout[4 * plane + idx] = 0.0f;
                 oout[5 * plane + idx] = 0.0f;
-                {
-                    int du = (int)floorf(u * (float)depth_w / (float)obs_w);
-                    int dv = (int)floorf(v * (float)depth_h / (float)obs_h);
-                    if (du >= 0 && du < depth_w && dv >= 0 && dv < depth_h) {
-                        float z = obs_depth[(size_t)dv * (size_t)depth_w + (size_t)du];
-                        if (isfinite(z) && z >= z_floor && z < 4.5f) {
-                            float xyz_x = (u - K->cx) * z / K->fx;
-                            float xyz_y = (v - K->cy) * z / K->fy;
-                            oout[3 * plane + idx] = pack_component((xyz_x - tx) * inv_r);
-                            oout[4 * plane + idx] = pack_component((xyz_y - ty) * inv_r);
-                            oout[5 * plane + idx] = pack_component((z - tz) * inv_r);
+                if (isfinite(u) && isfinite(v) &&
+                    u >= 0.0f && u < (float)obs_w &&
+                    v >= 0.0f && v < (float)obs_h) {
+                    float duf = u * (float)depth_w / (float)obs_w;
+                    float dvf = v * (float)depth_h / (float)obs_h;
+                    if (isfinite(duf) && isfinite(dvf) &&
+                        duf >= 0.0f && duf < (float)depth_w &&
+                        dvf >= 0.0f && dvf < (float)depth_h) {
+                        int du = safe_floor_int(duf, 0, depth_w - 1);
+                        int dv = safe_floor_int(dvf, 0, depth_h - 1);
+                        if (du >= 0 && du < depth_w && dv >= 0 && dv < depth_h) {
+                            float z = obs_depth[(size_t)dv * (size_t)depth_w + (size_t)du];
+                            if (isfinite(z) && z >= z_floor && z < 4.5f) {
+                                float xyz_x = (u - K->cx) * z / K->fx;
+                                float xyz_y = (v - K->cy) * z / K->fy;
+                                oout[3 * plane + idx] = pack_component((xyz_x - tx) * inv_r);
+                                oout[4 * plane + idx] = pack_component((xyz_y - ty) * inv_r);
+                                oout[5 * plane + idx] = pack_component((z - tz) * inv_r);
+                            }
                         }
                     }
                 }

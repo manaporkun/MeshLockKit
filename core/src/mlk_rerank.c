@@ -162,11 +162,23 @@ static void zscore_floor(const double *xs, int n, double floor_std, double *out)
 
 static int cmp_double(const void *a, const void *b) {
     double da = *(const double *)a, db = *(const double *)b;
-    return (da > db) - (da < db);
+    int na = isnan(da), nb = isnan(db);
+    if (na || nb) return na - nb;
+    if (da < db) return -1;
+    if (da > db) return 1;
+    return 0;
 }
 
 static double clipd(double x, double lo, double hi) {
     return x < lo ? lo : (x > hi ? hi : x);
+}
+
+static int all_finite(const float *v, int n) {
+    int i;
+    for (i = 0; i < n; i++) {
+        if (!isfinite(v[i])) return 0;
+    }
+    return 1;
 }
 
 mlk_status mlk_rerank_fuse(const float *logits, const mlk_rerank_scores *comps,
@@ -176,6 +188,15 @@ mlk_status mlk_rerank_fuse(const float *logits, const mlk_rerank_scores *comps,
     double med_z, mean_valid = 0.0, gate;
     int i;
     if (!logits || !comps || !out_fused || count < 1) return MLK_ERR_INVALID_ARG;
+    if (!isfinite(w_depth) || !isfinite(w_edge) || !all_finite(logits, count)) {
+        return MLK_ERR_INVALID_ARG;
+    }
+    for (i = 0; i < count; i++) {
+        if (!isfinite(comps[i].depth_score) || !isfinite(comps[i].edge_score) ||
+            !isfinite(comps[i].valid_fraction) || !isfinite(comps[i].tz)) {
+            return MLK_ERR_INVALID_ARG;
+        }
+    }
     zl = (double *)malloc((size_t)count * sizeof(double));
     zd = (double *)malloc((size_t)count * sizeof(double));
     ze = (double *)malloc((size_t)count * sizeof(double));
@@ -218,7 +239,16 @@ mlk_lock_grade mlk_evaluate_lock_grade(const mlk_lock_quality *q) {
     float far_relax, max_reject_viol, max_ready_viol, min_ready_inlier;
     const float min_ready_edge = 0.12f;
     int burst_stable, depth_ok, edge_ok;
-    if (!q) return MLK_LOCK_REJECTED;
+    if (!q || q->struct_size != sizeof(*q)) return MLK_LOCK_REJECTED;
+    if (!isfinite(q->scorenet_logit) || !isfinite(q->dino_peak_score) ||
+        !isfinite(q->visible_inlier_fraction) ||
+        !isfinite(q->free_space_violation_fraction) ||
+        !isfinite(q->visible_edge_score) ||
+        !isfinite(q->valid_depth_fraction) ||
+        !isfinite(q->distance_meters) ||
+        !isfinite(q->burst_max_jitter_mm)) {
+        return MLK_LOCK_REJECTED;
+    }
     far_relax = q->distance_meters > 0.75f ? 0.08f : 0.0f;
     max_reject_viol = 0.32f + far_relax;
     max_ready_viol = 0.16f + far_relax;

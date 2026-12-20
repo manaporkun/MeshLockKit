@@ -393,4 +393,258 @@ final class UniversalMeshLoaderTests: XCTestCase {
         }(), contains: "out of range")
         XCTAssertEqual(negativeError?.domain, "CADTrackingMesh")
     }
+
+    private func appendI32LE(_ data: inout Data, _ value: Int32) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    func testASCIIPLYNegativeElementCountsThrowCleanly() throws {
+        let negativeVertices = """
+        ply
+        format ascii 1.0
+        element vertex -1
+        property float x
+        property float y
+        property float z
+        element face 0
+        property list uchar int vertex_indices
+        end_header
+        """
+        let vertexURL = try writeTemp(Data((negativeVertices + "\n").utf8), ext: "ply")
+        defer { try? FileManager.default.removeItem(at: vertexURL) }
+        XCTAssertThrowsError(try CADTrackingMesh(plyURL: vertexURL, device: device)) { error in
+            let nsError = error as NSError
+            XCTAssertEqual(nsError.domain, "CADTrackingMesh")
+            XCTAssertEqual(nsError.code, 17)
+        }
+
+        let negativeFaces = """
+        ply
+        format ascii 1.0
+        element vertex 3
+        property float x
+        property float y
+        property float z
+        element face -1
+        property list uchar int vertex_indices
+        end_header
+        0 0 0
+        0.1 0 0
+        0 0.1 0
+        """
+        let faceURL = try writeTemp(Data(negativeFaces.utf8), ext: "ply")
+        defer { try? FileManager.default.removeItem(at: faceURL) }
+        XCTAssertThrowsError(try CADTrackingMesh(plyURL: faceURL, device: device)) { error in
+            let nsError = error as NSError
+            XCTAssertEqual(nsError.domain, "CADTrackingMesh")
+            XCTAssertEqual(nsError.code, 17)
+        }
+    }
+
+    func testASCIIPLYHugeFaceCountAndMalformedFacesDoNotTrap() throws {
+        let overflowingFaceCount = """
+        ply
+        format ascii 1.0
+        element vertex 3
+        property float x
+        property float y
+        property float z
+        element face 3074457345618258603
+        property list uchar int vertex_indices
+        end_header
+        0 0 0
+        0.1 0 0
+        0 0.1 0
+        3 0 1 2
+        """
+        let overflowURL = try writeTemp(Data(overflowingFaceCount.utf8), ext: "ply")
+        defer { try? FileManager.default.removeItem(at: overflowURL) }
+        let overflowMesh = try CADTrackingMesh(plyURL: overflowURL, device: device)
+        XCTAssertEqual(overflowMesh.triangleCount, 1)
+        XCTAssertEqual(overflowMesh.vertices.count, 3)
+
+        let malformedFaces = """
+        ply
+        format ascii 1.0
+        element vertex 3
+        property float x
+        property float y
+        property float z
+        element face 4
+        property list uchar int vertex_indices
+        end_header
+        0 0 0
+        0.1 0 0
+        0 0.1 0
+        9223372036854775807 0 1 2
+        3 0 1 99
+        3 -1 0 1
+        3 0 1 2
+        """
+        let malformedURL = try writeTemp(Data(malformedFaces.utf8), ext: "ply")
+        defer { try? FileManager.default.removeItem(at: malformedURL) }
+        let malformedMesh = try CADTrackingMesh(plyURL: malformedURL, device: device)
+        XCTAssertEqual(malformedMesh.triangleCount, 1)
+        XCTAssertEqual(malformedMesh.vertices.count, 3)
+        XCTAssertEqual(Array(malformedMesh.indices.prefix(3)), [0, 1, 2])
+    }
+
+    func testASCIIPLYOutOfBoundsPropertyColumnsAreSkipped() throws {
+        let ascii = """
+        ply
+        format ascii 1.0
+        element vertex 4
+        property float a
+        property float b
+        property float c
+        property float x
+        property float y
+        property float z
+        element face 1
+        property list uchar int vertex_indices
+        end_header
+        0 0 0
+        0 0 0 0.1 0 0
+        0 0 0 0 0.1 0
+        0 0 0 0 0 0.05
+        3 0 1 2
+        """
+        let url = try writeTemp(Data(ascii.utf8), ext: "ply")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let mesh = try CADTrackingMesh(plyURL: url, device: device)
+        XCTAssertEqual(mesh.vertices.count, 3)
+        XCTAssertEqual(mesh.triangleCount, 1)
+        XCTAssertEqual(mesh.dimensionsMeters.x, 0.1, accuracy: 1e-5)
+        XCTAssertEqual(mesh.dimensionsMeters.y, 0.1, accuracy: 1e-5)
+        XCTAssertEqual(mesh.dimensionsMeters.z, 0.05, accuracy: 1e-5)
+    }
+
+    func testBinaryPLYIntegerCoordinatePropertiesLoad() throws {
+        var body = Data()
+        let points: [(Int32, Int32, Int32)] = [(-10, 0, 0), (90, 0, 0), (-10, 40, 0)]
+        for p in points {
+            appendI32LE(&body, p.0)
+            appendI32LE(&body, p.1)
+            appendI32LE(&body, p.2)
+        }
+        body.append(3)
+        appendU32LE(&body, 0)
+        appendU32LE(&body, 1)
+        appendU32LE(&body, 2)
+        let data = makeBinaryPLY(
+            headerLines: [
+                "ply",
+                "format binary_little_endian 1.0",
+                "element vertex 3",
+                "property int x",
+                "property int y",
+                "property int z",
+                "element face 1",
+                "property list uchar int vertex_indices",
+            ],
+            body: body
+        )
+        let url = try writeTemp(data, ext: "ply")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let mesh = try CADTrackingMesh(plyURL: url, device: device)
+        XCTAssertEqual(mesh.triangleCount, 1)
+        XCTAssertEqual(mesh.vertices.count, 3)
+        XCTAssertEqual(mesh.vertices[0].x, -10, accuracy: 1e-5)
+        XCTAssertEqual(mesh.vertices[1].x, 90, accuracy: 1e-5)
+        XCTAssertEqual(mesh.vertices[2].y, 40, accuracy: 1e-5)
+        XCTAssertEqual(mesh.dimensionsMeters.x, 100, accuracy: 1e-4)
+        XCTAssertEqual(mesh.dimensionsMeters.y, 40, accuracy: 1e-4)
+    }
+
+    func testBinaryPLYUnsignedCharCoordinatesAreNotColorScaled() throws {
+        var body = Data([
+            0, 0, 0,
+            100, 0, 0,
+            0, 50, 0,
+            3,
+        ])
+        appendU32LE(&body, 0)
+        appendU32LE(&body, 1)
+        appendU32LE(&body, 2)
+        let data = makeBinaryPLY(
+            headerLines: [
+                "ply",
+                "format binary_little_endian 1.0",
+                "element vertex 3",
+                "property uchar x",
+                "property uchar y",
+                "property uchar z",
+                "element face 1",
+                "property list uchar int vertex_indices",
+            ],
+            body: body
+        )
+        let url = try writeTemp(data, ext: "ply")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let mesh = try CADTrackingMesh(plyURL: url, device: device)
+        XCTAssertEqual(mesh.triangleCount, 1)
+        XCTAssertEqual(mesh.dimensionsMeters.x, 100, accuracy: 1e-4)
+        XCTAssertEqual(mesh.dimensionsMeters.y, 50, accuracy: 1e-4)
+    }
+
+    func testModelIONegativeScaleFlipsWindingAndNormalUsesInverseTranspose() throws {
+        let usda = """
+        #usda 1.0
+        (
+            defaultPrim = "Root"
+        )
+
+        def Xform "Root"
+        {
+            float3 xformOp:scale = (-2, 1, 1)
+            uniform token[] xformOpOrder = ["xformOp:scale"]
+
+            def Mesh "Triangle"
+            {
+                int[] faceVertexCounts = [3]
+                int[] faceVertexIndices = [0, 1, 2]
+                point3f[] points = [(0, 0, 0), (0.2, 0, 0), (0, 0.1, 0)]
+                normal3f[] normals = [(0.70710678, 0.70710678, 0), (0.70710678, 0.70710678, 0), (0.70710678, 0.70710678, 0)] (
+                    interpolation = "vertex"
+                )
+            }
+        }
+        """
+        let url = try writeTemp(Data(usda.utf8), ext: "usda")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let mesh = try UniversalMeshLoader.loadTrackingMesh(
+            from: url, unitMode: .meters, upAxisMode: .zUp, device: device
+        )
+        XCTAssertEqual(mesh.triangleCount, 1)
+        XCTAssertEqual(mesh.vertices.count, 3)
+        XCTAssertEqual(Array(mesh.indices.prefix(3)), [0, 2, 1])
+        XCTAssertEqual(mesh.normals[0].x, -0.4472136, accuracy: 1e-4)
+        XCTAssertEqual(mesh.normals[0].y, 0.8944272, accuracy: 1e-4)
+        XCTAssertEqual(mesh.dimensionsMeters.x, 0.4, accuracy: 1e-5)
+        XCTAssertEqual(mesh.dimensionsMeters.y, 0.1, accuracy: 1e-5)
+    }
+
+    func testNormalizeFiniteSafeNormals() throws {
+        let raw = cubeRaw(lo: SIMD3<Float>(0, 0, 0), hi: SIMD3<Float>(0.1, 0.1, 0.1))
+        let huge = SIMD3<Float>(3e38, 3e38, 3e38)
+        let rawWithHugeNormals = UniversalMeshLoader.RawGeometry(
+            vertices: raw.vertices,
+            normals: [SIMD3<Float>](repeating: huge, count: raw.vertices.count),
+            colors: [],
+            indices: raw.indices
+        )
+        let normalized = try UniversalMeshLoader.normalize(
+            raw: rawWithHugeNormals,
+            fileExtension: "stl",
+            unitMode: .meters,
+            upAxisMode: .zUp
+        )
+        XCTAssertEqual(normalized.normals.count, normalized.vertices.count)
+        for normal in normalized.normals {
+            XCTAssertTrue(normal.x.isFinite && normal.y.isFinite && normal.z.isFinite)
+            let length = simd_length(normal)
+            XCTAssertEqual(length, 1, accuracy: 1e-4)
+        }
+    }
 }

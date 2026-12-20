@@ -62,14 +62,15 @@ extension MetalCropRenderer {
     /// Upload previously extracted silhouette samples into the shared GPU edge buffers.
     func loadEdgeSamples(_ samples: [EdgeSample]) {
         guard !samples.isEmpty else { return }
+        let count = min(samples.count, SilhouetteEdgePolish.sampleCapacity)
         let ptr = edgeSampleBuffer.contents().assumingMemoryBound(to: EdgeSample.self)
         samples.withUnsafeBufferPointer { buffer in
             if let base = buffer.baseAddress {
-                memcpy(ptr, base, samples.count * MemoryLayout<EdgeSample>.stride)
+                memcpy(ptr, base, count * MemoryLayout<EdgeSample>.stride)
             }
         }
         edgeSampleCountBuffer.contents()
-            .assumingMemoryBound(to: UInt32.self).pointee = UInt32(samples.count)
+            .assumingMemoryBound(to: UInt32.self).pointee = UInt32(count)
     }
 
     /// Shared extraction path that leaves the samples resident in the GPU edge buffers.
@@ -167,7 +168,8 @@ extension MetalCropRenderer {
     ) throws -> [EdgePolishScore] {
         let count = posesCentered.count
         guard count > 0, count <= SilhouetteEdgePolish.maxCandidatesPerBatch,
-              sampleCount > 0, let cmd = commandQueue.makeCommandBuffer() else {
+              sampleCount > 0, sampleCount <= SilhouetteEdgePolish.sampleCapacity,
+              let cmd = commandQueue.makeCommandBuffer() else {
             throw RenderError.batchEncodingFailed
         }
         let posesPtr = edgePoseBuffer.contents().assumingMemoryBound(to: simd_float4x4.self)

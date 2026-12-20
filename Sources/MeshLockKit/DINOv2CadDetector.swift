@@ -119,14 +119,15 @@ final class DINOv2CadDetector: @unchecked Sendable {
 
         let cfg = MLModelConfiguration()
         cfg.computeUnits = .cpuAndNeuralEngine
-        guard let url = CoreMLModelLocator.locate(named: normalizedName, directory: coreMLDirectory) else {
+        guard let model = try CoreMLModelLocator.loadModel(
+            named: normalizedName, in: coreMLDirectory, configuration: cfg
+        ) else {
             throw NSError(
                 domain: "DINOv2CadDetector",
                 code: 1,
                 userInfo: [NSLocalizedDescriptionKey: "Missing \(normalizedName).mlmodelc or \(normalizedName).mlpackage. Pass MeshLockConfig.coreMLDirectory or stage it in the app bundle (export the CoreML bundles or pass MeshLockConfig.coreMLDirectory)."]
             )
         }
-        let model = try MLModel(contentsOf: url, configuration: cfg)
         let modelDescription = model.modelDescription
         let creatorMeta = modelDescription.metadata[.creatorDefinedKey] as? [String: Any]
         if let rawScore = creatorMeta?["meshlock_min_detection_score"] as? String,
@@ -242,7 +243,7 @@ final class DINOv2CadDetector: @unchecked Sendable {
         renderer: MetalCropRenderer,
         rotation90CW: UInt32
     ) throws -> Float {
-        CVPixelBufferLockBaseAddress(depthBuffer, .readOnly)
+        guard CVPixelBufferLockBaseAddress(depthBuffer, .readOnly) == kCVReturnSuccess else { return 0 }
         defer { CVPixelBufferUnlockBaseAddress(depthBuffer, .readOnly) }
         let dW = CVPixelBufferGetWidth(depthBuffer)
         let dH = CVPixelBufferGetHeight(depthBuffer)
@@ -315,6 +316,16 @@ final class DINOv2CadDetector: @unchecked Sendable {
         }
     }
 
+    /// Normalize an optional user tap hint once at the API boundary. Invalid hints
+    /// (NaN/Inf/out-of-range) become `nil` so they cannot disable detection gates.
+    static func validHintSensorUV(_ hint: SIMD2<Float>?) -> SIMD2<Float>? {
+        guard let hint,
+              hint.x.isFinite, hint.y.isFinite,
+              hint.x >= 0, hint.x <= 1,
+              hint.y >= 0, hint.y <= 1 else { return nil }
+        return hint
+    }
+
     /// Inverse map: native sensor normalized coordinate -> upright display normalized coordinate.
     static func sensorToDisplayUV(
         _ su: Float,
@@ -346,9 +357,10 @@ final class DINOv2CadDetector: @unchecked Sendable {
         hintSensorUV: SIMD2<Float>? = nil
     ) throws -> DetectionResult? {
         let t0 = CFAbsoluteTimeGetCurrent()
+        let validHint = Self.validHintSensorUV(hintSensorUV)
 
         // 1. Lock LiDAR depth once
-        CVPixelBufferLockBaseAddress(depthBuffer, .readOnly)
+        guard CVPixelBufferLockBaseAddress(depthBuffer, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(depthBuffer, .readOnly) }
         let dW = CVPixelBufferGetWidth(depthBuffer)
         let dH = CVPixelBufferGetHeight(depthBuffer)
@@ -381,7 +393,7 @@ final class DINOv2CadDetector: @unchecked Sendable {
             seedMaxDepth: seedMaxDepth,
             renderer: renderer,
             rotation90CW: rotation90CW,
-            hintSensorUV: hintSensorUV
+            hintSensorUV: validHint
         ) else { return nil }
 
         let extraction = extractPeakSeedsAndForeground(
@@ -438,7 +450,7 @@ final class DINOv2CadDetector: @unchecked Sendable {
 
         guard !seeds.isEmpty else { return nil }
         let foregroundExtentMeters = primaryForegroundMask?.foregroundExtentMeters
-        if hintSensorUV == nil {
+        if validHint == nil {
             guard Self.passesPhysicalAndGlobalPreGate(
                 objectDiameter: objectDiameter,
                 foregroundExtentMeters: foregroundExtentMeters,

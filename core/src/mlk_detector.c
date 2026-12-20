@@ -20,6 +20,19 @@ static int valid_depth(float z, float lo, float hi) {
     return isfinite(z) && z > lo && z < hi;
 }
 
+/* Truncating float-to-int cast after checking finite and an inclusive range. */
+static int safe_trunc_float(float x, int lo, int hi) {
+    if (!isfinite(x) || x <= (float)lo) return lo;
+    if (x >= (float)hi) return hi;
+    return (int)x;
+}
+
+static int safe_lround_float(float x, int lo, int hi) {
+    if (!isfinite(x) || x <= (float)lo) return lo;
+    if (x >= (float)hi) return hi;
+    return (int)lround((double)x);
+}
+
 /* Growable float-vector used for back-projected samples. */
 typedef struct fvec {
     float *data;
@@ -115,12 +128,24 @@ mlk_status mlk_detect_seeds_from_heatmap(
     if (!params || !heatmap || !depth || !out_seeds || !out_seed_count) {
         return MLK_ERR_INVALID_ARG;
     }
+    if (params->struct_size != sizeof(*params)) {
+        return MLK_ERR_INVALID_ARG;
+    }
     grid = params->grid;
     dW = params->depth_w;
     dH = params->depth_h;
     diam = params->mesh_diameter;
-    if (grid < 2 || grid > 128 || dW < 8 || dH < 8 || !(diam > 0.0f) ||
-        params->K_depth.fx == 0.0f || params->K_depth.fy == 0.0f) {
+    if (grid < 2 || grid > 128 || dW < 8 || dH < 8 ||
+        !isfinite(diam) || !(diam > 0.0f) ||
+        !isfinite(params->K_depth.fx) || !isfinite(params->K_depth.fy) ||
+        !isfinite(params->K_depth.cx) || !isfinite(params->K_depth.cy) ||
+        !(params->K_depth.fx > 0.0f) || !(params->K_depth.fy > 0.0f) ||
+        !isfinite(params->crop_u0) || !isfinite(params->crop_v0) ||
+        !isfinite(params->crop_u1) || !isfinite(params->crop_v1) ||
+        !(params->crop_u0 >= 0.0f && params->crop_u0 < params->crop_u1 &&
+          params->crop_u1 <= 1.0f) ||
+        !(params->crop_v0 >= 0.0f && params->crop_v0 < params->crop_v1 &&
+          params->crop_v1 <= 1.0f)) {
         return MLK_ERR_INVALID_ARG;
     }
     npatch = grid * grid;
@@ -129,7 +154,6 @@ mlk_status mlk_detect_seeds_from_heatmap(
     if (max_seeds > 8) max_seeds = 8;
     span_u = params->crop_u1 - params->crop_u0;
     span_v = params->crop_v1 - params->crop_v0;
-    if (!(span_u > 0.0f) || !(span_v > 0.0f)) { span_u = 1.0f; span_v = 1.0f; }
     radius = diam * 0.5f;
     *out_seed_count = 0;
     if (out_peak_score) *out_peak_score = 0.0f;
@@ -163,10 +187,12 @@ mlk_status mlk_detect_seeds_from_heatmap(
         int py = i / grid, px = i % grid;
         float un = params->crop_u0 + ((float)px + 0.5f) / (float)grid * span_u;
         float vn = params->crop_v0 + ((float)py + 0.5f) / (float)grid * span_v;
-        int su = (int)(un * (float)(dW - 1));
-        int sv = (int)(vn * (float)(dH - 1));
-        int rad_u = (int)((float)dW * span_u / (float)grid * 0.45f);
-        int rad_v = (int)((float)dH * span_v / (float)grid * 0.45f);
+        int su = safe_trunc_float(un * (float)(dW - 1), 0, dW - 1);
+        int sv = safe_trunc_float(vn * (float)(dH - 1), 0, dH - 1);
+        int rad_u = safe_trunc_float((float)dW * span_u / (float)grid * 0.45f,
+                                     0, dW);
+        int rad_v = safe_trunc_float((float)dH * span_v / (float)grid * 0.45f,
+                                     0, dH);
         int u0, u1, v0, v1, ux, vy;
         size_t ok = 0, required;
         if (rad_u < 2) rad_u = 2;
@@ -272,16 +298,6 @@ mlk_status mlk_detect_seeds_from_heatmap(
                 }
             }
         }
-        if (rank == 0 && out_hot_mask) {
-            int any_core = 0;
-            for (ci = 0; ci < n_comp; ci++) {
-                if (heatmap[comp[ci]] >= core_thresh) { out_hot_mask[comp[ci]] = 1; any_core = 1; }
-            }
-            if (!any_core) {
-                for (ci = 0; ci < n_comp; ci++) out_hot_mask[comp[ci]] = 1;
-            }
-        }
-
         xs.count = 0; ys.count = 0; zs.count = 0; core_zs.count = 0;
         for (ci = 0; ci < n_comp; ci++) {
             int pi = comp[ci];
@@ -290,6 +306,7 @@ mlk_status mlk_detect_seeds_from_heatmap(
             float wt;
             float suc, svc;
             int hsu, hsv, u0, u1, v0, v1, ux, vy, is_core;
+            int suc_i, svc_i;
             if (diff < 0.01f) diff = 0.01f;
             wt = diff * diff; /* squared excess weight */
             suc = (params->crop_u0 + ((float)px + 0.5f) / (float)grid * span_u) * (float)(dW - 1);
@@ -297,12 +314,16 @@ mlk_status mlk_detect_seeds_from_heatmap(
             wu += (double)suc * (double)wt;
             wv += (double)svc * (double)wt;
             tw += (double)wt;
-            hsu = (int)((float)dW * span_u / (float)grid * 0.42f); if (hsu < 2) hsu = 2;
-            hsv = (int)((float)dH * span_v / (float)grid * 0.42f); if (hsv < 2) hsv = 2;
-            u0 = (int)suc - hsu; if (u0 < 0) u0 = 0;
-            u1 = (int)suc + hsu; if (u1 > dW - 1) u1 = dW - 1;
-            v0 = (int)svc - hsv; if (v0 < 0) v0 = 0;
-            v1 = (int)svc + hsv; if (v1 > dH - 1) v1 = dH - 1;
+            hsu = safe_trunc_float((float)dW * span_u / (float)grid * 0.42f, 0, dW);
+            if (hsu < 2) hsu = 2;
+            hsv = safe_trunc_float((float)dH * span_v / (float)grid * 0.42f, 0, dH);
+            if (hsv < 2) hsv = 2;
+            suc_i = safe_trunc_float(suc, 0, dW - 1);
+            svc_i = safe_trunc_float(svc, 0, dH - 1);
+            u0 = suc_i - hsu; if (u0 < 0) u0 = 0;
+            u1 = suc_i + hsu; if (u1 > dW - 1) u1 = dW - 1;
+            v0 = svc_i - hsv; if (v0 < 0) v0 = 0;
+            v1 = svc_i + hsv; if (v1 > dH - 1) v1 = dH - 1;
             if (u0 < min_su) min_su = u0;
             if (u1 > max_su) max_su = u1;
             if (v0 < min_sv) min_sv = v0;
@@ -327,6 +348,15 @@ mlk_status mlk_detect_seeds_from_heatmap(
             }
         }
         if (zs.count < 8 || tw <= 0.0) continue;
+        if (rank == 0 && out_hot_mask) {
+            int any_core = 0;
+            for (ci = 0; ci < n_comp; ci++) {
+                if (heatmap[comp[ci]] >= core_thresh) { out_hot_mask[comp[ci]] = 1; any_core = 1; }
+            }
+            if (!any_core) {
+                for (ci = 0; ci < n_comp; ci++) out_hot_mask[comp[ci]] = 1;
+            }
+        }
         if (core_zs.count >= 6) {
             med_z = select_sample(core_zs.data, core_zs.count, (int)((float)core_zs.count * 0.30f));
         } else {
@@ -395,8 +425,8 @@ mlk_status mlk_detect_seeds_from_heatmap(
                 float dx = (float)cos(ang), dy = (float)sin(ang);
                 for (mi = 0; mi < 2; mi++) {
                     float mult = mi == 0 ? 0.85f : 1.25f;
-                    int pu = (int)lround((double)(uc + dx * box_ru * mult));
-                    int pv = (int)lround((double)(vc + dy * box_rv * mult));
+                    int pu = safe_lround_float(uc + dx * box_ru * mult, 0, dW - 1);
+                    int pv = safe_lround_float(vc + dy * box_rv * mult, 0, dH - 1);
                     float vp[25];
                     int nv = 0, qx, qy;
                     float zp, dz;

@@ -172,12 +172,12 @@ public enum UniversalMeshLoader {
         var finalNormals = [SIMD3<Float>]()
         finalNormals.reserveCapacity(finalVerts.count)
         let hasValidNormals = raw.normals.count == raw.vertices.count
-            && raw.normals.contains(where: { simd_length_squared($0) > 1e-6 })
+            && raw.normals.allSatisfy { $0.x.isFinite && $0.y.isFinite && $0.z.isFinite }
+            && raw.normals.contains(where: { $0.x != 0 || $0.y != 0 || $0.z != 0 })
         if hasValidNormals {
             for n in raw.normals {
                 let rn = rot * n
-                let len = simd_length(rn)
-                finalNormals.append(len > 1e-6 ? rn / len : SIMD3<Float>(0, 0, 1))
+                finalNormals.append(safeNormalize(rn))
             }
         } else {
             var acc = [SIMD3<Float>](repeating: .zero, count: finalVerts.count)
@@ -188,8 +188,7 @@ public enum UniversalMeshLoader {
                 acc[i0] += n; acc[i1] += n; acc[i2] += n
             }
             for a in acc {
-                let len = simd_length(a)
-                finalNormals.append(len > 1e-7 ? a / len : SIMD3<Float>(0, 0, 1))
+                finalNormals.append(safeNormalize(a))
             }
         }
 
@@ -232,6 +231,40 @@ public enum UniversalMeshLoader {
 
     // MARK: - Apple ModelIO Loader (USDZ / USD / OBJ / STL)
 
+    private static func safeNormalize(_ v: SIMD3<Float>) -> SIMD3<Float> {
+        guard v.x.isFinite, v.y.isFinite, v.z.isFinite else {
+            return SIMD3<Float>(0, 0, 1)
+        }
+        let maxAbs = max(abs(v.x), max(abs(v.y), abs(v.z)))
+        guard maxAbs.isFinite, maxAbs > 0 else {
+            return SIMD3<Float>(0, 0, 1)
+        }
+        let scaled = v / maxAbs
+        let len = simd_length(scaled)
+        guard len.isFinite, len > 1e-6 else {
+            return SIMD3<Float>(0, 0, 1)
+        }
+        return scaled / len
+    }
+
+    @inline(__always)
+    private static func appendTriangle(
+        _ a: UInt32,
+        _ b: UInt32,
+        _ c: UInt32,
+        flipped: Bool,
+        into indices: inout [UInt32]
+    ) {
+        indices.append(a)
+        if flipped {
+            indices.append(c)
+            indices.append(b)
+        } else {
+            indices.append(b)
+            indices.append(c)
+        }
+    }
+
     private static func parseWithModelIO(url: URL) throws -> RawGeometry {
         let asset = MDLAsset(url: url)
         guard asset.count > 0 else {
@@ -243,33 +276,82 @@ public enum UniversalMeshLoader {
         var outColors: [SIMD3<Float>] = []
         var outIndices: [UInt32] = []
 
-        func walk(_ obj: MDLObject, parentMatrix: simd_float4x4) {
+        struct PendingNode {
+            let object: MDLObject
+            let parentMatrix: simd_float4x4
+            let depth: Int
+        }
+
+        let maxNodes = 10_000
+        let maxDepth = 256
+        var stack: [PendingNode] = []
+        for i in stride(from: asset.count - 1, through: 0, by: -1) {
+            stack.append(PendingNode(
+                object: asset.object(at: i),
+                parentMatrix: matrix_identity_float4x4,
+                depth: 0
+            ))
+        }
+        var visitedNodes = 0
+
+        while let pending = stack.popLast() {
+            visitedNodes += 1
+            guard visitedNodes <= maxNodes else {
+                throw NSError(
+                    domain: "UniversalMeshLoader", code: 6,
+                    userInfo: [NSLocalizedDescriptionKey: "Model scene hierarchy exceeds maximum node count (\(maxNodes))"]
+                )
+            }
+            let obj = pending.object
             let local = obj.transform?.matrix ?? matrix_identity_float4x4
-            let world = parentMatrix * local
-            let normalMat = simd_float3x3(columns: (
+            let world = pending.parentMatrix * local
+            let world3x3 = simd_float3x3(columns: (
                 SIMD3<Float>(world.columns.0.x, world.columns.0.y, world.columns.0.z),
                 SIMD3<Float>(world.columns.1.x, world.columns.1.y, world.columns.1.z),
                 SIMD3<Float>(world.columns.2.x, world.columns.2.y, world.columns.2.z)
             ))
+            let det = simd_determinant(world3x3)
+            let flipWinding = det < 0
+            var normalMat = world3x3
+            if det.isFinite, abs(det) > 1e-30 {
+                let candidate = simd_transpose(simd_inverse(world3x3))
+                let allFinite = candidate.columns.0.x.isFinite && candidate.columns.0.y.isFinite && candidate.columns.0.z.isFinite
+                    && candidate.columns.1.x.isFinite && candidate.columns.1.y.isFinite && candidate.columns.1.z.isFinite
+                    && candidate.columns.2.x.isFinite && candidate.columns.2.y.isFinite && candidate.columns.2.z.isFinite
+                if allFinite {
+                    normalMat = candidate
+                }
+            }
 
             if let mesh = obj as? MDLMesh {
                 appendMDLMesh(
                     mesh,
                     worldMatrix: world,
                     normalMatrix: normalMat,
+                    flipWinding: flipWinding,
                     outVerts: &outVerts,
                     outNormals: &outNormals,
                     outColors: &outColors,
                     outIndices: &outIndices
                 )
             }
-            for child in obj.children.objects {
-                walk(child, parentMatrix: world)
+            let children = obj.children.objects
+            guard pending.depth < maxDepth else {
+                if !children.isEmpty {
+                    throw NSError(
+                        domain: "UniversalMeshLoader", code: 7,
+                        userInfo: [NSLocalizedDescriptionKey: "Model scene hierarchy exceeds maximum depth (\(maxDepth))"]
+                    )
+                }
+                continue
             }
-        }
-
-        for i in 0..<asset.count {
-            walk(asset.object(at: i), parentMatrix: matrix_identity_float4x4)
+            for child in children.reversed() {
+                stack.append(PendingNode(
+                    object: child,
+                    parentMatrix: world,
+                    depth: pending.depth + 1
+                ))
+            }
         }
 
         return RawGeometry(vertices: outVerts, normals: outNormals, colors: outColors, indices: outIndices)
@@ -279,6 +361,7 @@ public enum UniversalMeshLoader {
         _ mesh: MDLMesh,
         worldMatrix: simd_float4x4,
         normalMatrix: simd_float3x3,
+        flipWinding: Bool,
         outVerts: inout [SIMD3<Float>],
         outNormals: inout [SIMD3<Float>],
         outColors: inout [SIMD3<Float>],
@@ -308,6 +391,10 @@ public enum UniversalMeshLoader {
         }
 
         let baseVertex = UInt32(outVerts.count)
+        let vertexStart = outVerts.count
+        let normalStart = outNormals.count
+        let colorStart = outColors.count
+        let indexStart = outIndices.count
         let posPtr = posAttr.dataStart
         let posStride = posAttr.stride
 
@@ -321,8 +408,7 @@ public enum UniversalMeshLoader {
                 var n = SIMD3<Float>(0, 0, 1)
                 memcpy(&n, normAttr.dataStart.advanced(by: i * normAttr.stride), MemoryLayout<SIMD3<Float>>.size)
                 let nw = normalMatrix * n
-                let l = simd_length(nw)
-                outNormals.append(l > 1e-6 ? nw / l : SIMD3<Float>(0, 0, 1))
+                outNormals.append(safeNormalize(nw))
             } else {
                 outNormals.append(.zero)
             }
@@ -336,78 +422,87 @@ public enum UniversalMeshLoader {
             }
         }
 
-        guard let submeshes = mesh.submeshes else { return }
-        for case let sub as MDLSubmesh in submeshes {
-            let idxCount = sub.indexCount
-            guard idxCount >= 3 else { continue }
-            let idxMap = sub.indexBuffer.map()
-            let idxPtr = idxMap.bytes
+        if let submeshes = mesh.submeshes {
+            for case let sub as MDLSubmesh in submeshes {
+                let idxCount = sub.indexCount
+                guard idxCount >= 3 else { continue }
+                let idxMap = sub.indexBuffer.map()
+                let idxPtr = idxMap.bytes
 
-            func readIdx(_ k: Int) -> UInt32 {
-                switch sub.indexType {
-                case .uInt8:
-                    return UInt32(idxPtr.load(fromByteOffset: k, as: UInt8.self))
-                case .uInt16:
-                    var v: UInt16 = 0
-                    memcpy(&v, idxPtr.advanced(by: k * 2), 2)
-                    return UInt32(v)
-                case .uInt32:
-                    var v: UInt32 = 0
-                    memcpy(&v, idxPtr.advanced(by: k * 4), 4)
-                    return v
+                func readIdx(_ k: Int) -> UInt32 {
+                    switch sub.indexType {
+                    case .uInt8:
+                        return UInt32(idxPtr.load(fromByteOffset: k, as: UInt8.self))
+                    case .uInt16:
+                        var v: UInt16 = 0
+                        memcpy(&v, idxPtr.advanced(by: k * 2), 2)
+                        return UInt32(v)
+                    case .uInt32:
+                        var v: UInt32 = 0
+                        memcpy(&v, idxPtr.advanced(by: k * 4), 4)
+                        return v
+                    default:
+                        return 0
+                    }
+                }
+
+                switch sub.geometryType {
+                case .triangles:
+                    for k in stride(from: 0, to: idxCount - 2, by: 3) {
+                        let i0 = readIdx(k), i1 = readIdx(k + 1), i2 = readIdx(k + 2)
+                        guard Int(i0) < vCount, Int(i1) < vCount, Int(i2) < vCount else { continue }
+                        appendTriangle(baseVertex + i0, baseVertex + i1, baseVertex + i2, flipped: flipWinding, into: &outIndices)
+                    }
+                case .quads:
+                    for k in stride(from: 0, to: idxCount - 3, by: 4) {
+                        let i0 = readIdx(k), i1 = readIdx(k + 1), i2 = readIdx(k + 2), i3 = readIdx(k + 3)
+                        guard Int(max(max(i0, i1), max(i2, i3))) < vCount else { continue }
+                        appendTriangle(baseVertex + i0, baseVertex + i1, baseVertex + i2, flipped: flipWinding, into: &outIndices)
+                        appendTriangle(baseVertex + i0, baseVertex + i2, baseVertex + i3, flipped: flipWinding, into: &outIndices)
+                    }
+                case .triangleStrips:
+                    for k in 0..<(idxCount - 2) {
+                        let i0 = readIdx(k), i1 = readIdx(k + 1), i2 = readIdx(k + 2)
+                        guard Int(max(i0, max(i1, i2))) < vCount else { continue }
+                        if k % 2 == 0 {
+                            appendTriangle(baseVertex + i0, baseVertex + i1, baseVertex + i2, flipped: flipWinding, into: &outIndices)
+                        } else {
+                            appendTriangle(baseVertex + i1, baseVertex + i0, baseVertex + i2, flipped: flipWinding, into: &outIndices)
+                        }
+                    }
+                case .variableTopology:
+                    if let topo = sub.topology, let faceBuf = topo.faceTopology {
+                        let fcMap = faceBuf.map()
+                        let fcPtr = fcMap.bytes
+                        var cursor = 0
+                        for f in 0..<topo.faceCount {
+                            let nv = Int(fcPtr.load(fromByteOffset: f, as: UInt8.self))
+                            guard nv >= 3, cursor + nv <= idxCount else { cursor += nv; continue }
+                            let v0 = readIdx(cursor)
+                            for t in 1..<(nv - 1) {
+                                let v1 = readIdx(cursor + t), v2 = readIdx(cursor + t + 1)
+                                if Int(max(v0, max(v1, v2))) < vCount {
+                                    appendTriangle(baseVertex + v0, baseVertex + v1, baseVertex + v2, flipped: flipWinding, into: &outIndices)
+                                }
+                            }
+                            cursor += nv
+                        }
+                    }
                 default:
-                    return 0
+                    break
                 }
             }
+        }
 
-            switch sub.geometryType {
-            case .triangles:
-                for k in stride(from: 0, to: idxCount - 2, by: 3) {
-                    let i0 = readIdx(k), i1 = readIdx(k + 1), i2 = readIdx(k + 2)
-                    guard Int(i0) < vCount, Int(i1) < vCount, Int(i2) < vCount else { continue }
-                    outIndices.append(baseVertex + i0)
-                    outIndices.append(baseVertex + i1)
-                    outIndices.append(baseVertex + i2)
-                }
-            case .quads:
-                for k in stride(from: 0, to: idxCount - 3, by: 4) {
-                    let i0 = readIdx(k), i1 = readIdx(k + 1), i2 = readIdx(k + 2), i3 = readIdx(k + 3)
-                    guard Int(max(max(i0, i1), max(i2, i3))) < vCount else { continue }
-                    outIndices.append(baseVertex + i0); outIndices.append(baseVertex + i1); outIndices.append(baseVertex + i2)
-                    outIndices.append(baseVertex + i0); outIndices.append(baseVertex + i2); outIndices.append(baseVertex + i3)
-                }
-            case .triangleStrips:
-                for k in 0..<(idxCount - 2) {
-                    let i0 = readIdx(k), i1 = readIdx(k + 1), i2 = readIdx(k + 2)
-                    guard Int(max(i0, max(i1, i2))) < vCount else { continue }
-                    if k % 2 == 0 {
-                        outIndices.append(baseVertex + i0); outIndices.append(baseVertex + i1); outIndices.append(baseVertex + i2)
-                    } else {
-                        outIndices.append(baseVertex + i1); outIndices.append(baseVertex + i0); outIndices.append(baseVertex + i2)
-                    }
-                }
-            case .variableTopology:
-                if let topo = sub.topology, let faceBuf = topo.faceTopology {
-                    let fcMap = faceBuf.map()
-                    let fcPtr = fcMap.bytes
-                    var cursor = 0
-                    for f in 0..<topo.faceCount {
-                        let nv = Int(fcPtr.load(fromByteOffset: f, as: UInt8.self))
-                        guard nv >= 3, cursor + nv <= idxCount else { cursor += nv; continue }
-                        let v0 = readIdx(cursor)
-                        for t in 1..<(nv - 1) {
-                            let v1 = readIdx(cursor + t), v2 = readIdx(cursor + t + 1)
-                            if Int(max(v0, max(v1, v2))) < vCount {
-                                outIndices.append(baseVertex + v0)
-                                outIndices.append(baseVertex + v1)
-                                outIndices.append(baseVertex + v2)
-                            }
-                        }
-                        cursor += nv
-                    }
-                }
-            default:
-                break
+        if outIndices.count == indexStart {
+            if outVerts.count > vertexStart {
+                outVerts.removeSubrange(vertexStart...)
+            }
+            if outNormals.count > normalStart {
+                outNormals.removeSubrange(normalStart...)
+            }
+            if outColors.count > colorStart {
+                outColors.removeSubrange(colorStart...)
             }
         }
     }

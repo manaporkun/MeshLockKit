@@ -312,8 +312,11 @@ final class MetalCropRenderer: @unchecked Sendable {
         arkitWorldFromCam: simd_float4x4,
         timestamp: TimeInterval
     ) -> GPUFrameSnapshot? {
-        CVPixelBufferLockBaseAddress(rgbBuffer, .readOnly)
-        CVPixelBufferLockBaseAddress(depthBuffer, .readOnly)
+        guard CVPixelBufferLockBaseAddress(rgbBuffer, .readOnly) == kCVReturnSuccess else { return nil }
+        guard CVPixelBufferLockBaseAddress(depthBuffer, .readOnly) == kCVReturnSuccess else {
+            CVPixelBufferUnlockBaseAddress(rgbBuffer, .readOnly)
+            return nil
+        }
         defer {
             CVPixelBufferUnlockBaseAddress(rgbBuffer, .readOnly)
             CVPixelBufferUnlockBaseAddress(depthBuffer, .readOnly)
@@ -494,14 +497,16 @@ final class MetalCropRenderer: @unchecked Sendable {
     }
 
     /// Sample live ARFrame YCbCr (full or zoomed crop in display UV) into upright `[1, 3, 224, 224]` float32 RGB for DINOv2 (<0.2 ms).
+    /// Returns `false` on command-buffer/encoder failure or incomplete GPU execution.
+    @discardableResult
     func sampleFrameForDINOv2(
         frame: GPUFrameSnapshot,
         rotation90CW: UInt32,
         cropRectDisplay: SIMD4<Float> = SIMD4<Float>(0, 0, 1, 1),
         rgbDst: UnsafeMutableRawPointer
-    ) {
+    ) -> Bool {
         guard let cmd = commandQueue.makeCommandBuffer(),
-              let enc = cmd.makeComputeCommandEncoder() else { return }
+              let enc = cmd.makeComputeCommandEncoder() else { return false }
         var u = DinoSampleUniforms(
             cropRectDisplay: cropRectDisplay,
             outSize: UInt32(dinoSize),
@@ -518,7 +523,9 @@ final class MetalCropRenderer: @unchecked Sendable {
         enc.endEncoding()
         cmd.commit()
         cmd.waitUntilCompleted()
+        guard cmd.status == .completed, cmd.error == nil else { return false }
         memcpy(rgbDst, dinoRgbBuffer.contents(), 3 * dinoSize * dinoSize * MemoryLayout<Float>.stride)
+        return true
     }
 
     /// Render a single 224x224 CAD template over mid-gray background for DINOv2 template bank creation.
@@ -529,9 +536,24 @@ final class MetalCropRenderer: @unchecked Sendable {
         K: simd_float3x3,
         rgbDst: UnsafeMutableRawPointer
     ) -> [Float] {
-        guard let cmd = commandQueue.makeCommandBuffer() else {
-            return [Float](repeating: 0, count: dinoSize * dinoSize)
+        if let mask = renderCADTemplate224Checked(
+            mesh: mesh, poseCentered: poseCentered, K: K, rgbDst: rgbDst
+        ) {
+            return mask
         }
+        memset(rgbDst, 0, 3 * dinoSize * dinoSize * MemoryLayout<Float>.stride)
+        return [Float](repeating: 0, count: dinoSize * dinoSize)
+    }
+
+    /// Checked variant of `renderCADTemplate224` that returns `nil` on Metal failure
+    /// so callers can abort instead of consuming stale RGB/empty mask data.
+    func renderCADTemplate224Checked(
+        mesh: CADTrackingMesh,
+        poseCentered: simd_float4x4,
+        K: simd_float3x3,
+        rgbDst: UnsafeMutableRawPointer
+    ) -> [Float]? {
+        guard let cmd = commandQueue.makeCommandBuffer() else { return nil }
         let rp = MTLRenderPassDescriptor()
         rp.colorAttachments[0].texture = dinoColorTex
         rp.colorAttachments[0].loadAction = .clear
@@ -554,38 +576,37 @@ final class MetalCropRenderer: @unchecked Sendable {
             zNear: 0.01,
             zFar: 10.0
         )
-        if let rEnc = cmd.makeRenderCommandEncoder(descriptor: rp) {
-            rEnc.setRenderPipelineState(renderPipeline)
-            rEnc.setDepthStencilState(depthStencilState)
-            rEnc.setCullMode(.none)
-            rEnc.setVertexBuffer(mesh.vertexBuffer, offset: 0, index: 0)
-            rEnc.setVertexBytes(&rUniforms, length: MemoryLayout<RenderUniforms>.stride, index: 1)
-            rEnc.drawIndexedPrimitives(
-                type: .triangle,
-                indexCount: mesh.indexCount,
-                indexType: .uint32,
-                indexBuffer: mesh.indexBuffer,
-                indexBufferOffset: 0
-            )
-            rEnc.endEncoding()
-        }
+        guard let rEnc = cmd.makeRenderCommandEncoder(descriptor: rp) else { return nil }
+        rEnc.setRenderPipelineState(renderPipeline)
+        rEnc.setDepthStencilState(depthStencilState)
+        rEnc.setCullMode(.none)
+        rEnc.setVertexBuffer(mesh.vertexBuffer, offset: 0, index: 0)
+        rEnc.setVertexBytes(&rUniforms, length: MemoryLayout<RenderUniforms>.stride, index: 1)
+        rEnc.drawIndexedPrimitives(
+            type: .triangle,
+            indexCount: mesh.indexCount,
+            indexType: .uint32,
+            indexBuffer: mesh.indexBuffer,
+            indexBufferOffset: 0
+        )
+        rEnc.endEncoding()
 
         var outDim = UInt32(dinoSize)
         let tgSize = MTLSize(width: 16, height: 16, depth: 1)
         let tgCount = MTLSize(width: (dinoSize + 15) / 16, height: (dinoSize + 15) / 16, depth: 1)
-        if let cEnc = cmd.makeComputeCommandEncoder() {
-            cEnc.setComputePipelineState(dinoTemplatePipeline)
-            cEnc.setTexture(dinoColorTex, index: 0)
-            cEnc.setTexture(dinoXyzTex, index: 1)
-            cEnc.setBuffer(dinoRgbBuffer, offset: 0, index: 0)
-            cEnc.setBuffer(dinoMaskBuffer, offset: 0, index: 1)
-            cEnc.setBytes(&outDim, length: MemoryLayout<UInt32>.stride, index: 2)
-            cEnc.dispatchThreadgroups(tgCount, threadsPerThreadgroup: tgSize)
-            cEnc.endEncoding()
-        }
+        guard let cEnc = cmd.makeComputeCommandEncoder() else { return nil }
+        cEnc.setComputePipelineState(dinoTemplatePipeline)
+        cEnc.setTexture(dinoColorTex, index: 0)
+        cEnc.setTexture(dinoXyzTex, index: 1)
+        cEnc.setBuffer(dinoRgbBuffer, offset: 0, index: 0)
+        cEnc.setBuffer(dinoMaskBuffer, offset: 0, index: 1)
+        cEnc.setBytes(&outDim, length: MemoryLayout<UInt32>.stride, index: 2)
+        cEnc.dispatchThreadgroups(tgCount, threadsPerThreadgroup: tgSize)
+        cEnc.endEncoding()
 
         cmd.commit()
         cmd.waitUntilCompleted()
+        guard cmd.status == .completed, cmd.error == nil else { return nil }
         memcpy(rgbDst, dinoRgbBuffer.contents(), 3 * dinoSize * dinoSize * MemoryLayout<Float>.stride)
 
         var fgMask = [Float](repeating: 0, count: dinoSize * dinoSize)

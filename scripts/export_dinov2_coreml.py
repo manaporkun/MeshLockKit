@@ -118,38 +118,41 @@ def export_dinov2(
     out_dir: Path | str = DEFAULT_OUT_DIR,
     skip_verify: bool = False,
 ) -> Path:
-    import coremltools as ct
-    import numpy as np
-
+    if img_h <= 0 or img_w <= 0:
+        raise ValueError(f"Height and width must be positive (got {img_h}x{img_w})")
+    if img_h % 14 or img_w % 14:
+        raise ValueError(f"Height and width must be multiples of 14 (got {img_h}x{img_w})")
     if not _HAS_TORCH:
         raise RuntimeError(
             "PyTorch is required to export DINOv2. Install dependencies with: "
             "pip install -r scripts/requirements.txt"
         )
-    if img_h % 14 or img_w % 14:
-        raise ValueError(f"Height and width must be multiples of 14 (got {img_h}x{img_w})")
+    import coremltools as ct
+    import numpy as np
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     print("Loading Meta DINOv2 backbone (Apache-2.0) via torch.hub...")
-    backbone = torch.hub.load("facebookresearch/dinov2", backbone_name)
+    backbone = torch.hub.load("facebookresearch/dinov2", backbone_name, trust_repo=True)
     backbone.eval()
 
-    wrapper = DINOv2SmallCoreML(backbone, img_h=img_h, img_w=img_w).eval()
-
-    # 1. Verify PyTorch wrapper vs stock backbone before CoreML export
+    # 1. Verify PyTorch wrapper vs stock backbone before CoreML export.
+    # Compute stock reference outputs BEFORE wrapping mutates backbone.blocks.attn.
     sample = torch.rand(1, 3, img_h, img_w, dtype=torch.float32)
+    mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
+    std = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
     with torch.no_grad():
-        mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
-        std = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
         ref = backbone.forward_features((sample - mean) / std)
         ref_patch = F.normalize(ref["x_norm_patchtokens"], dim=-1)
         ref_cls = F.normalize(ref["x_norm_clstoken"], dim=-1)
+
+    wrapper = DINOv2SmallCoreML(backbone, img_h=img_h, img_w=img_w).eval()
+    with torch.no_grad():
         w_patch, w_cls = wrapper(sample)
-        print(
-            f"Wrapper vs stock DINOv2 max_abs: patch={(w_patch - ref_patch).abs().max().item():.2e}, "
-            f"cls={(w_cls - ref_cls).abs().max().item():.2e}"
-        )
+    print(
+        f"Wrapper vs stock DINOv2 max_abs: patch={(w_patch - ref_patch).abs().max().item():.2e}, "
+        f"cls={(w_cls - ref_cls).abs().max().item():.2e}"
+    )
 
     traced = torch.jit.trace(wrapper, (sample,))
     mlmodel = ct.convert(
@@ -225,6 +228,8 @@ def main(argv=None) -> None:
         help="Skip post-export CoreML parity and latency verification",
     )
     args = parser.parse_args(argv)
+    if args.height <= 0 or args.width <= 0:
+        parser.error("--height and --width must be positive multiples of 14")
     if args.height % 14 or args.width % 14:
         parser.error("--height and --width must be multiples of 14")
     out = export_dinov2(

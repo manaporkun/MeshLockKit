@@ -177,6 +177,28 @@ static void test_refine_delta(void) {
     }
     CHECK(mlk_apply_refine_delta(pose, zero, zero, 0.0f) == MLK_ERR_INVALID_ARG);
     CHECK(mlk_apply_refine_delta(NULL, zero, zero, 0.2f) == MLK_ERR_INVALID_ARG);
+
+    /* Non-finite deltas or input pose reject without mutating the pose. */
+    {
+        float bad[3] = {0.0f, 0.0f, 0.0f};
+        float badPose[16];
+        make_identity_pose(badPose, 0.0f, 0.0f, 0.6f);
+        memcpy(orig, badPose, sizeof(orig));
+        bad[0] = NAN;
+        CHECK(mlk_apply_refine_delta(badPose, bad, zero, 0.2f) ==
+              MLK_ERR_INVALID_ARG);
+        CHECK(memcmp(badPose, orig, sizeof(badPose)) == 0);
+        bad[0] = 0.0f; bad[1] = INFINITY;
+        CHECK(mlk_apply_refine_delta(badPose, bad, zero, 0.2f) ==
+              MLK_ERR_INVALID_ARG);
+        bad[1] = 0.0f; bad[2] = NAN;
+        CHECK(mlk_apply_refine_delta(badPose, zero, bad, 0.2f) ==
+              MLK_ERR_INVALID_ARG);
+        make_identity_pose(badPose, 0.0f, 0.0f, 0.6f);
+        badPose[4] = NAN;
+        CHECK(mlk_apply_refine_delta(badPose, zero, zero, 0.2f) ==
+              MLK_ERR_INVALID_ARG);
+    }
 }
 
 static void test_crop_window(void) {
@@ -213,6 +235,34 @@ static void test_crop_window(void) {
     CHECK_NEAR(win.top, 70.0f, 1e-4f);
     CHECK(mlk_compute_crop_window(pose, &K, -1.0f, 1.2f, 160, &win) ==
           MLK_ERR_INVALID_ARG);
+
+    /* Non-finite K/pose/diameter/ratio reject cleanly. */
+    {
+        mlk_intrinsics badK = K;
+        float badPose[16];
+        make_identity_pose(badPose, 0.0f, 0.0f, 1.0f);
+        badK.fx = NAN;
+        CHECK(mlk_compute_crop_window(badPose, &badK, 0.2f, 1.2f, 160, &win) ==
+              MLK_ERR_INVALID_ARG);
+        badK = K; badK.fy = INFINITY;
+        CHECK(mlk_compute_crop_window(badPose, &badK, 0.2f, 1.2f, 160, &win) ==
+              MLK_ERR_INVALID_ARG);
+        badK = K; badK.cx = NAN;
+        CHECK(mlk_compute_crop_window(badPose, &badK, 0.2f, 1.2f, 160, &win) ==
+              MLK_ERR_INVALID_ARG);
+        badK = K; badK.fx = -500.0f;
+        CHECK(mlk_compute_crop_window(badPose, &badK, 0.2f, 1.2f, 160, &win) ==
+              MLK_ERR_INVALID_ARG);
+        make_identity_pose(badPose, 0.0f, 0.0f, 1.0f);
+        badPose[3] = NAN;
+        CHECK(mlk_compute_crop_window(badPose, &K, 0.2f, 1.2f, 160, &win) ==
+              MLK_ERR_INVALID_ARG);
+        make_identity_pose(badPose, 0.0f, 0.0f, 1.0f);
+        CHECK(mlk_compute_crop_window(badPose, &K, INFINITY, 1.2f, 160, &win) ==
+              MLK_ERR_INVALID_ARG);
+        CHECK(mlk_compute_crop_window(badPose, &K, 0.2f, NAN, 160, &win) ==
+              MLK_ERR_INVALID_ARG);
+    }
 }
 
 static void test_hybrid_rotations(void) {
@@ -423,6 +473,23 @@ static void test_rasterizer(void) {
     }
     CHECK(mlk_rasterize_batch(NULL, 1, pose, &K, bbox, 32, 32, 1, color,
                               xyz) == MLK_ERR_INVALID_ARG);
+
+    /* struct_size must match; non-finite rotations/bboxes reject cleanly. */
+    mesh.struct_size--;
+    CHECK(mlk_rasterize_batch(&mesh, 1, pose, &K, bbox, 32, 32, 1, color,
+                              xyz) == MLK_ERR_INVALID_ARG);
+    mesh.struct_size = sizeof(mesh);
+    {
+        float badPose[16], badBbox[4] = {0.0f, 0.0f, 32.0f, 32.0f};
+        make_identity_pose(badPose, 0.0f, 0.0f, 1.0f);
+        badPose[1] = NAN;
+        CHECK(mlk_rasterize_batch(&mesh, 1, badPose, &K, bbox, 32, 32, 1,
+                                  color, xyz) == MLK_ERR_INVALID_ARG);
+        make_identity_pose(badPose, 0.0f, 0.0f, 1.0f);
+        badBbox[2] = NAN;
+        CHECK(mlk_rasterize_batch(&mesh, 1, badPose, &K, badBbox, 32, 32, 1,
+                                  color, xyz) == MLK_ERR_INVALID_ARG);
+    }
 }
 
 #define PLANE (160 * 160)
@@ -505,6 +572,48 @@ static void test_pack_crop_pair(void) {
     CHECK(mlk_pack_crop_pair(0, rcol, rxyz, orgb, 160, 160, odepth, 160, 160,
                              pose, &win, &K, 0.2f, 0.001f, rout, oout) ==
           MLK_ERR_INVALID_ARG);
+
+    /* Non-finite K/pose/window/z_invalid reject; huge finite window and NaN
+     * raw_z must not trigger float-to-int UB or leak NaN channels. */
+    win.left = 0.0f; win.right = 160.0f; win.top = 0.0f; win.bottom = 160.0f;
+    {
+        mlk_intrinsics badK = K;
+        float badPose[16];
+        mlk_crop_window badWin = win;
+        badK.fx = NAN;
+        CHECK(mlk_pack_crop_pair(1, rcol, rxyz, orgb, 160, 160, odepth, 160, 160,
+                                 pose, &win, &badK, 0.2f, MLK_REFINE_Z_INVALID,
+                                 rout, oout) == MLK_ERR_INVALID_ARG);
+        badK = K; badK.fy = 0.0f;
+        CHECK(mlk_pack_crop_pair(1, rcol, rxyz, orgb, 160, 160, odepth, 160, 160,
+                                 pose, &win, &badK, 0.2f, MLK_REFINE_Z_INVALID,
+                                 rout, oout) == MLK_ERR_INVALID_ARG);
+        memcpy(badPose, pose, sizeof(badPose));
+        badPose[5] = NAN;
+        CHECK(mlk_pack_crop_pair(1, rcol, rxyz, orgb, 160, 160, odepth, 160, 160,
+                                 badPose, &win, &K, 0.2f, MLK_REFINE_Z_INVALID,
+                                 rout, oout) == MLK_ERR_INVALID_ARG);
+        badWin.left = NAN;
+        CHECK(mlk_pack_crop_pair(1, rcol, rxyz, orgb, 160, 160, odepth, 160, 160,
+                                 pose, &badWin, &K, 0.2f, MLK_REFINE_Z_INVALID,
+                                 rout, oout) == MLK_ERR_INVALID_ARG);
+        CHECK(mlk_pack_crop_pair(1, rcol, rxyz, orgb, 160, 160, odepth, 160, 160,
+                                 pose, &win, &K, 0.2f, NAN, rout, oout) ==
+              MLK_ERR_INVALID_ARG);
+        badWin = win;
+        badWin.left = -1e30f; badWin.right = 1e30f;
+        CHECK(mlk_pack_crop_pair(1, rcol, rxyz, orgb, 160, 160, odepth, 160, 160,
+                                 pose, &badWin, &K, 0.2f, MLK_REFINE_Z_INVALID,
+                                 rout, oout) == MLK_OK);
+        rxyz[p1 * 3 + 2] = NAN;
+        CHECK(mlk_pack_crop_pair(1, rcol, rxyz, orgb, 160, 160, odepth, 160, 160,
+                                 pose, &win, &K, 0.2f, MLK_REFINE_Z_INVALID,
+                                 rout, oout) == MLK_OK);
+        CHECK_NEAR(rout[3 * PLANE + p1], 0.0f, 0.0f);
+        CHECK_NEAR(rout[4 * PLANE + p1], 0.0f, 0.0f);
+        CHECK_NEAR(rout[5 * PLANE + p1], 0.0f, 0.0f);
+        rxyz[p1 * 3 + 2] = 0.5f;
+    }
 }
 
 /* Fill a packed crop pair with a solid fg square [60,100)x[60,100) whose
@@ -587,6 +696,31 @@ static void test_rerank(void) {
     CHECK(comps[0].fg_count == 1);
     CHECK_NEAR(comps[0].depth_score, 0.0f, 0.0f);
     CHECK_NEAR(comps[0].valid_fraction, 0.0f, 0.0f);
+
+    /* Non-finite fusion inputs reject instead of producing NaN scores. */
+    {
+        float badLogits[3] = {1.0f, NAN, -1.0f};
+        mlk_rerank_scores badComps[3];
+        float ff[3], fg = 0.0f;
+        CHECK(mlk_rerank_fuse(badLogits, comps, 3, 0.85f, 0.70f, ff, &fg) ==
+              MLK_ERR_INVALID_ARG);
+        memcpy(badComps, comps, sizeof(badComps));
+        badComps[0].tz = NAN;
+        CHECK(mlk_rerank_fuse(logits, badComps, 3, 0.85f, 0.70f, ff, &fg) ==
+              MLK_ERR_INVALID_ARG);
+        memcpy(badComps, comps, sizeof(badComps));
+        badComps[1].depth_score = INFINITY;
+        CHECK(mlk_rerank_fuse(logits, badComps, 3, 0.85f, 0.70f, ff, &fg) ==
+              MLK_ERR_INVALID_ARG);
+        memcpy(badComps, comps, sizeof(badComps));
+        badComps[2].valid_fraction = NAN;
+        CHECK(mlk_rerank_fuse(logits, badComps, 3, 0.85f, 0.70f, ff, &fg) ==
+              MLK_ERR_INVALID_ARG);
+        CHECK(mlk_rerank_fuse(logits, comps, 3, NAN, 0.70f, ff, &fg) ==
+              MLK_ERR_INVALID_ARG);
+        CHECK(mlk_rerank_fuse(logits, comps, 3, 0.85f, INFINITY, ff, &fg) ==
+              MLK_ERR_INVALID_ARG);
+    }
 }
 
 static mlk_lock_quality good_quality(void) {
@@ -651,6 +785,25 @@ static void test_lock_grade(void) {
     q.visible_edge_score = 0.4f;
     CHECK(mlk_evaluate_lock_grade(&q) == MLK_LOCK_MARGINAL);
     CHECK(mlk_evaluate_lock_grade(NULL) == MLK_LOCK_REJECTED);
+    /* Version mismatch and non-finite metrics hard-reject instead of passing. */
+    q = good_quality();
+    q.struct_size--;
+    CHECK(mlk_evaluate_lock_grade(&q) == MLK_LOCK_REJECTED);
+    q = good_quality();
+    q.free_space_violation_fraction = NAN;
+    CHECK(mlk_evaluate_lock_grade(&q) == MLK_LOCK_REJECTED);
+    q = good_quality();
+    q.visible_inlier_fraction = NAN;
+    CHECK(mlk_evaluate_lock_grade(&q) == MLK_LOCK_REJECTED);
+    q = good_quality();
+    q.scorenet_logit = NAN;
+    CHECK(mlk_evaluate_lock_grade(&q) == MLK_LOCK_REJECTED);
+    q = good_quality();
+    q.valid_depth_fraction = NAN;
+    CHECK(mlk_evaluate_lock_grade(&q) == MLK_LOCK_REJECTED);
+    q = good_quality();
+    q.distance_meters = INFINITY;
+    CHECK(mlk_evaluate_lock_grade(&q) == MLK_LOCK_REJECTED);
 }
 
 /* Detector fixture: 256x192 depth, 16x16 patch grid, K_d f=200 c=(128,96),
@@ -783,6 +936,66 @@ static void test_detector_and_voting(void) {
     CHECK(mlk_detect_seeds_from_heatmap(&p, heatmap, depth, seeds, &n_seeds,
                                         NULL, NULL, NULL) == MLK_OK);
     CHECK(n_seeds == 0);
+
+    /* A valid hot patch whose component has no valid depth samples must not
+     * mark out_hot_mask (no seed is emitted for it). */
+    {
+        int x, y, i, any_hot = 0;
+        fill_detector_fixture(heatmap, depth, 0.0f);
+        for (y = 96; y <= 106; y += 2)
+            for (x = 128; x <= 142; x += 2)
+                depth[y * DW + x] = 0.6f;
+        for (i = 0; i < GRID * GRID; i++) hot[i] = 0xAA;
+        n_seeds = -1;
+        CHECK(mlk_detect_seeds_from_heatmap(&p, heatmap, depth, seeds,
+                                            &n_seeds, NULL, NULL, hot) ==
+              MLK_OK);
+        CHECK(n_seeds == 0);
+        for (i = 0; i < GRID * GRID; i++) if (hot[i]) any_hot = 1;
+        CHECK(any_hot == 0);
+    }
+
+    /* struct_size and non-finite/out-of-range detector params reject. */
+    {
+        mlk_seed_detect_params bad = p;
+        n_seeds = -1;
+        bad.struct_size--;
+        CHECK(mlk_detect_seeds_from_heatmap(&bad, heatmap, depth, seeds,
+                                            &n_seeds, NULL, NULL, NULL) ==
+              MLK_ERR_INVALID_ARG);
+        bad = p; bad.K_depth.fx = NAN;
+        CHECK(mlk_detect_seeds_from_heatmap(&bad, heatmap, depth, seeds,
+                                            &n_seeds, NULL, NULL, NULL) ==
+              MLK_ERR_INVALID_ARG);
+        bad = p; bad.K_depth.fy = NAN;
+        CHECK(mlk_detect_seeds_from_heatmap(&bad, heatmap, depth, seeds,
+                                            &n_seeds, NULL, NULL, NULL) ==
+              MLK_ERR_INVALID_ARG);
+        bad = p; bad.K_depth.cx = NAN;
+        CHECK(mlk_detect_seeds_from_heatmap(&bad, heatmap, depth, seeds,
+                                            &n_seeds, NULL, NULL, NULL) ==
+              MLK_ERR_INVALID_ARG);
+        bad = p; bad.K_depth.fx = -1.0f;
+        CHECK(mlk_detect_seeds_from_heatmap(&bad, heatmap, depth, seeds,
+                                            &n_seeds, NULL, NULL, NULL) ==
+              MLK_ERR_INVALID_ARG);
+        bad = p; bad.mesh_diameter = INFINITY;
+        CHECK(mlk_detect_seeds_from_heatmap(&bad, heatmap, depth, seeds,
+                                            &n_seeds, NULL, NULL, NULL) ==
+              MLK_ERR_INVALID_ARG);
+        bad = p; bad.crop_u0 = NAN;
+        CHECK(mlk_detect_seeds_from_heatmap(&bad, heatmap, depth, seeds,
+                                            &n_seeds, NULL, NULL, NULL) ==
+              MLK_ERR_INVALID_ARG);
+        bad = p; bad.crop_u0 = 0.7f; bad.crop_u1 = 0.4f;
+        CHECK(mlk_detect_seeds_from_heatmap(&bad, heatmap, depth, seeds,
+                                            &n_seeds, NULL, NULL, NULL) ==
+              MLK_ERR_INVALID_ARG);
+        bad = p; bad.crop_v1 = 1.5f;
+        CHECK(mlk_detect_seeds_from_heatmap(&bad, heatmap, depth, seeds,
+                                            &n_seeds, NULL, NULL, NULL) ==
+              MLK_ERR_INVALID_ARG);
+    }
 
     /* Viewpoint voting: two hot patches whose top matches are view 2;
      * a cold patch favouring view 1 must not vote. fg layout: 6 tokens,

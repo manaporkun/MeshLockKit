@@ -105,12 +105,18 @@ extension DINOv2CadDetector {
                 SIMD4<Float>(0, 0, dist, 1)
             ))
 
-            let fgMask = renderer.renderCADTemplate224(
+            guard let fgMask = renderer.renderCADTemplate224Checked(
                 mesh: mesh,
                 poseCentered: pose,
                 K: K,
                 rgbDst: rgbInputArray.dataPointer
-            )
+            ) else {
+                throw NSError(
+                    domain: "DINOv2CadDetector",
+                    code: 8,
+                    userInfo: [NSLocalizedDescriptionKey: "Metal template rendering failed for view \(i)"]
+                )
+            }
             try encodeTemplateView(
                 fgMask: fgMask,
                 viewIndex: i,
@@ -163,12 +169,18 @@ extension DINOv2CadDetector {
                     SIMD4<Float>(rObInCam.columns.2, 0),
                     SIMD4<Float>(0, 0, closeUpDist, 1)
                 ))
-                let fgMask = renderer.renderCADTemplate224(
+                guard let fgMask = renderer.renderCADTemplate224Checked(
                     mesh: mesh,
                     poseCentered: pose,
                     K: K,
                     rgbDst: rgbInputArray.dataPointer
-                )
+                ) else {
+                    throw NSError(
+                        domain: "DINOv2CadDetector",
+                        code: 8,
+                        userInfo: [NSLocalizedDescriptionKey: "Metal close-up template rendering failed for view \(i)"]
+                    )
+                }
                 try encodeTemplateView(
                     fgMask: fgMask,
                     viewIndex: numViews + i,

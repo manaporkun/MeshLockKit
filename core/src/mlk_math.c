@@ -15,6 +15,14 @@ static float clampf(float x, float lo, float hi) {
     return x < lo ? lo : (x > hi ? hi : x);
 }
 
+static int finite_floats(const float *v, int n) {
+    int i;
+    for (i = 0; i < n; i++) {
+        if (!isfinite(v[i])) return 0;
+    }
+    return 1;
+}
+
 void mlk_mat3_mul(const float A[9], const float B[9], float out_R[9]) {
     float r[9];
     int i, j, k;
@@ -66,8 +74,10 @@ mlk_status mlk_apply_refine_delta(float in_out_pose[16], const float trans_out[3
     float w[3], dR[9], Rexp[9], RA[9], RB[9];
     float half_diam;
     int r, c;
-    if (!in_out_pose || !trans_out || !rot_out || !(mesh_diameter > 0.0f) ||
-        !isfinite(mesh_diameter)) {
+    if (!in_out_pose || !trans_out || !rot_out ||
+        !finite_floats(trans_out, 3) || !finite_floats(rot_out, 3) ||
+        !finite_floats(in_out_pose, 16) ||
+        !isfinite(mesh_diameter) || !(mesh_diameter > 0.0f)) {
         return MLK_ERR_INVALID_ARG;
     }
     half_diam = mesh_diameter * 0.5f;
@@ -95,8 +105,13 @@ mlk_status mlk_compute_crop_window(const float pose_centered[16],
     float tx, ty, z, r3d, u0, v0, r_px, left, top, right, bottom, f;
     float probes[4][2];
     int i;
-    if (!pose_centered || !K || !out_window || !(mesh_diameter > 0.0f) ||
-        !(crop_ratio > 0.0f) || out_size < 2 || K->fx == 0.0f || K->fy == 0.0f) {
+    if (!pose_centered || !K || !out_window || out_size < 2 ||
+        !finite_floats(pose_centered, 16) ||
+        !isfinite(K->fx) || !isfinite(K->fy) ||
+        !isfinite(K->cx) || !isfinite(K->cy) ||
+        !(K->fx > 0.0f) || !(K->fy > 0.0f) ||
+        !isfinite(mesh_diameter) || !(mesh_diameter > 0.0f) ||
+        !isfinite(crop_ratio) || !(crop_ratio > 0.0f)) {
         return MLK_ERR_INVALID_ARG;
     }
     tx = pose_centered[3]; ty = pose_centered[7];

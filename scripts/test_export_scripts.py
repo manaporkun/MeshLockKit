@@ -10,12 +10,13 @@ import hashlib
 import importlib.util
 import inspect
 import io
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import py_compile
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
@@ -305,6 +306,76 @@ class ProvenanceTests(unittest.TestCase):
             ],
         )
         self.assertEqual(commands[1][1][-2:], ["--out-name", "DINOv2Small.mlpackage"])
+
+
+class ExportScriptRecoveryTests(unittest.TestCase):
+    def test_load_source_redownloads_corrupt_cache_with_download(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "refiner_net.onnx"
+            path.write_bytes(b"truncated corrupt cache")
+            valid = b"valid pinned onnx payload"
+            digest = hashlib.sha256(valid).hexdigest()
+            downloads = []
+
+            def fake_urlretrieve(url, destination):
+                downloads.append((url, Path(destination)))
+                Path(destination).write_bytes(valid)
+
+            fake_onnx = types.SimpleNamespace(
+                load=lambda path, load_external_data=False: types.SimpleNamespace(
+                    graph=types.SimpleNamespace(initializer=[], node=[])
+                ),
+                TensorProto=types.SimpleNamespace(EXTERNAL=1),
+            )
+            with patch.dict(
+                fp.PINNED["files"],
+                {path.name: {"sha256": digest, "size": len(valid)}},
+                clear=True,
+            ), patch.dict(sys.modules, {"onnx": fake_onnx}), patch.object(
+                fp, "urlretrieve", side_effect=fake_urlretrieve
+            ), redirect_stdout(io.StringIO()):
+                model, loaded_digest = fp.load_source(
+                    Path(directory), path.name, download=True
+                )
+            self.assertEqual(loaded_digest, digest)
+            self.assertEqual(path.read_bytes(), valid)
+            self.assertEqual(len(model.graph.node), 0)
+            self.assertEqual(len(downloads), 1)
+            self.assertIn(path.name, downloads[0][0])
+
+    def test_load_source_keeps_rejecting_corrupt_cache_without_download(self):
+        fake_onnx = types.SimpleNamespace(
+            load=lambda path, load_external_data=False: types.SimpleNamespace(
+                graph=types.SimpleNamespace(initializer=[], node=[])
+            ),
+            TensorProto=types.SimpleNamespace(EXTERNAL=1),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "refiner_net.onnx"
+            path.write_bytes(b"corrupt")
+            valid = b"valid pinned onnx payload"
+            digest = hashlib.sha256(valid).hexdigest()
+            with patch.dict(
+                fp.PINNED["files"],
+                {path.name: {"sha256": digest, "size": len(valid)}},
+                clear=True,
+            ), patch.dict(sys.modules, {"onnx": fake_onnx}):
+                with self.assertRaisesRegex(ValueError, "pinned ONNX release"):
+                    fp.load_source(Path(directory), path.name, download=False)
+
+    def test_dinov2_rejects_non_positive_dimensions(self):
+        for height in (0, -14):
+            with self.subTest(height=height):
+                with self.assertRaises(ValueError):
+                    dino.export_dinov2(img_h=height, img_w=224)
+                with self.assertRaises(ValueError):
+                    dino.export_dinov2(img_h=224, img_w=height)
+        for flag in ("--height", "--width"):
+            for value in ("0", "-14"):
+                with self.subTest(flag=flag, value=value):
+                    with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                        dino.main([flag, value])
+                    self.assertEqual(ctx.exception.code, 2)
 
 
 @unittest.skipUnless(_has_modules("onnx"), "requires ONNX")

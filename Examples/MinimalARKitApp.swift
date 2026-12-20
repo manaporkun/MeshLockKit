@@ -60,7 +60,13 @@ final class AlignModel: ObservableObject {
         guard let aligner, !isWorking, let frame = arView.session.currentFrame else { return }
         let input: RGBDInputFrame
         do { input = try frame.makeMeshLockInputFrame(orientation: currentOrientation) }
-        catch { grade = nil; status = error.localizedDescription; return }
+        catch {
+            grade = nil
+            status = error.localizedDescription
+            previewAnchor?.removeFromParent()
+            previewAnchor = nil
+            return
+        }
         let worldFromCam = frame.camera.transform
         let intrinsics = frame.camera.intrinsics
         let timestamp = frame.timestamp
@@ -91,7 +97,11 @@ final class AlignModel: ObservableObject {
         isWorking = false
         self.grade = grade
         status = text
-        guard let handoff, let mesh = aligner?.activeMesh else { return }
+        guard let handoff, let mesh = aligner?.activeMesh else {
+            previewAnchor?.removeFromParent()
+            previewAnchor = nil
+            return
+        }
         var descriptor = MeshDescriptor(name: "cad-preview")
         descriptor.positions = MeshBuffer(mesh.vertices)
         descriptor.normals = MeshBuffer(mesh.normals)
@@ -108,6 +118,8 @@ final class AlignModel: ObservableObject {
             arView.scene.addAnchor(anchor)
             previewAnchor = anchor
         } catch {
+            previewAnchor?.removeFromParent()
+            previewAnchor = nil
             status = "Preview failed: \(error.localizedDescription)"
         }
     }

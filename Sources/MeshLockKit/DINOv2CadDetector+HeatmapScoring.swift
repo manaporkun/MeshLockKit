@@ -164,12 +164,12 @@ extension DINOv2CadDetector {
     ) throws -> (
         scores: [Float], fgSim: [Float], closeUpFgSim: [Float]?, clsToken: [Float]
     )? {
-        renderer.sampleFrameForDINOv2(
+        guard renderer.sampleFrameForDINOv2(
             frame: gpuFrame,
             rotation90CW: rotation90CW,
             cropRectDisplay: cropRectDisplay,
             rgbDst: rgbInputArray.dataPointer
-        )
+        ) else { return nil }
         let provider = try MLDictionaryFeatureProvider(dictionary: [
             "rgb": MLFeatureValue(multiArray: rgbInputArray),
         ])
@@ -343,9 +343,7 @@ extension DINOv2CadDetector {
         var hintedSeedFallback: SIMD3<Float>? = nil
         var hintedDisplayUV: (Float, Float)? = nil
 
-        if let hintUV = hintSensorUV,
-           hintUV.x.isFinite, hintUV.y.isFinite,
-           hintUV.x >= 0, hintUV.x <= 1, hintUV.y >= 0, hintUV.y <= 1 {
+        if let hintUV = Self.validHintSensorUV(hintSensorUV) {
             // User-guided Tap-to-Detect: sample LiDAR depth directly at the tapped pixel,
             // build a single focused crop around the tap, and skip global Pass-1 hunting.
             let (cxN, cyN) = Self.sensorToDisplayUV(hintUV.x, hintUV.y, rotation90CW: rotation90CW)

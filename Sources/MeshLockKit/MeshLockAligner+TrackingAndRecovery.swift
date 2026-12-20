@@ -45,6 +45,7 @@ extension MeshLockAligner {
     ) throws -> AlignmentResult? {
         pipelineLock.lock()
         defer { pipelineLock.unlock() }
+        let validHint = DINOv2CadDetector.validHintSensorUV(hintSensorUV)
         let effectiveSpeed = speed ?? presetSpec.defaultRegistrationSpeed
         let (detector, renderer, engine) = try requireFullPipeline()
         guard let snapshot = try makeSnapshot(frame: frame, renderer: renderer) else {
@@ -65,7 +66,7 @@ extension MeshLockAligner {
                 gravityUpInCvCam: frame.gravityUpInCvCam,
                 renderer: renderer,
                 rotation90CW: (frame.rotation90CW + UInt32(step)) % 4,
-                hintSensorUV: hintSensorUV
+                hintSensorUV: validHint
             ) {
                 detections.append(d)
             }
@@ -85,7 +86,7 @@ extension MeshLockAligner {
                     gravityUpInCvCam: frame.gravityUpInCvCam,
                     renderer: renderer,
                     rotation90CW: (frame.rotation90CW + UInt32(step)) % 4,
-                    hintSensorUV: hintSensorUV
+                    hintSensorUV: validHint
                 ) {
                     detections.append(d)
                 }
@@ -97,7 +98,7 @@ extension MeshLockAligner {
             logger?.log(.info, category: .detect, "No detection seeds survived LiDAR depth gate")
             return nil
         }
-        if hintSensorUV == nil {
+        if validHint == nil {
             guard det.peakScore.isFinite && det.peakScore >= minPeak else {
                 logger?.log(.info, category: .detect, "Detection rejected below peak threshold", metrics: [
                     "peak": Double(det.peakScore),

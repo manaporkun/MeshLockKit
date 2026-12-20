@@ -86,32 +86,39 @@ final class FoundationPoseEngine: @unchecked Sendable {
         aneConfig.computeUnits = .cpuAndNeuralEngine
 
         guard let refineB1URL = CoreMLModelLocator.locate(named: "FoundationPoseRefine", directory: coreMLDirectory),
-              let scoreFeatURL = CoreMLModelLocator.locate(named: "FoundationPoseScoreFeature", directory: coreMLDirectory),
-              let scoreCrossURL = CoreMLModelLocator.locate(named: "FoundationPoseScoreCross", directory: coreMLDirectory) else {
+              let refineB1 = try CoreMLModelLocator.loadModel(
+                  named: "FoundationPoseRefine", in: coreMLDirectory, configuration: aneConfig
+              ),
+              let scoreFeature = try CoreMLModelLocator.loadModel(
+                  named: "FoundationPoseScoreFeature", in: coreMLDirectory, configuration: aneConfig
+              ),
+              let scoreCross = try CoreMLModelLocator.loadModel(
+                  named: "FoundationPoseScoreCross", in: coreMLDirectory, configuration: aneConfig
+              ) else {
             throw NSError(
                 domain: "FoundationPoseEngine",
                 code: 1,
                 userInfo: [NSLocalizedDescriptionKey: "CoreML models not found. Pass MeshLockConfig.coreMLDirectory or stage them in the app bundle (export the CoreML bundles or pass MeshLockConfig.coreMLDirectory)."]
             )
         }
-
-        let refineB1 = try MLModel(contentsOf: refineB1URL, configuration: aneConfig)
         let refineB16: MLModel
-        if let refineB16URL = CoreMLModelLocator.locate(named: "FoundationPoseRefine_B16", directory: coreMLDirectory) {
-            refineB16 = try MLModel(contentsOf: refineB16URL, configuration: aneConfig)
+        if let loadedB16 = try CoreMLModelLocator.loadModel(
+            named: "FoundationPoseRefine_B16", in: coreMLDirectory, configuration: aneConfig
+        ) {
+            refineB16 = loadedB16
         } else {
             // Fallback to flexible model on GPU+ANE if B16 bundle isn't present
             let allCfg = MLModelConfiguration()
             allCfg.computeUnits = .all
             refineB16 = try MLModel(contentsOf: refineB1URL, configuration: allCfg)
         }
-        let scoreFeature = try MLModel(contentsOf: scoreFeatURL, configuration: aneConfig)
         // Optional second ScoreFeature instance on GPU for overlapping Stage-1 chunks.
         // A failure here degrades cleanly to the ANE double-buffered pipeline.
         let gpuConfig = MLModelConfiguration()
         gpuConfig.computeUnits = .cpuAndGPU
-        let scoreFeatureGPU = try? MLModel(contentsOf: scoreFeatURL, configuration: gpuConfig)
-        let scoreCross = try MLModel(contentsOf: scoreCrossURL, configuration: aneConfig)
+        let scoreFeatureGPU = try? CoreMLModelLocator.loadModel(
+            named: "FoundationPoseScoreFeature", in: coreMLDirectory, configuration: gpuConfig
+        )
 
         self.refineB1Model = refineB1
         self.refineB16Model = refineB16
@@ -348,13 +355,13 @@ final class FoundationPoseEngine: @unchecked Sendable {
     static let escalatedFullPoseLimit = 96
 
     static func winnerIndex(_ fused: [Float]) -> Int {
-        var bestIdx = 0
+        var bestIdx: Int?
         var bestFused = -Float.greatestFiniteMagnitude
-        for (i, s) in fused.enumerated() where s.isFinite && s > bestFused {
+        for (i, s) in fused.enumerated() where s.isFinite && (bestIdx == nil || s > bestFused) {
             bestFused = s
             bestIdx = i
         }
-        return bestIdx
+        return bestIdx ?? 0
     }
 
     func registrationResult(
@@ -364,8 +371,40 @@ final class FoundationPoseEngine: @unchecked Sendable {
         selectedIndex: Int? = nil, acceptedFastShortlist: Bool = false,
         fastShortlistStop: FastShortlistStop? = nil, applyEdgePolish: Bool = true
     ) -> RegistrationResult {
+        func fallbackResult(selectedIndex: Int) -> RegistrationResult {
+            RegistrationResult(
+                cvCamFromCAD: PoseMath.originalCADPose(
+                    fromCentered: matrix_identity_float4x4, modelCenter: mesh.modelCenter
+                ),
+                bestScore: -Float.greatestFiniteMagnitude,
+                winnerComponents: RerankComponents(
+                    depthScore: 0, edgeScore: 0,
+                    inlierFraction: 0, violationFraction: 0,
+                    validFraction: 0, tz: 0
+                ),
+                agreeingHypotheses: 0,
+                hypothesesEvaluated: evaluated,
+                seedCount: seeds,
+                priorCount: priors,
+                acceptedFastShortlist: acceptedFastShortlist,
+                fastShortlistStop: fastShortlistStop,
+                finalistPoses: finalists,
+                finalistScores: scores,
+                finalistComponents: components,
+                selectedIndex: max(selectedIndex, 0),
+                elapsedMs: (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+            )
+        }
+        guard !finalists.isEmpty else { return fallbackResult(selectedIndex: 0) }
+
         // The spherical search already selected and checked its winner.
-        let bestIdx = selectedIndex ?? Self.winnerIndex(Self.rerankFuse(logits: scores, comps: components))
+        var bestIdx = selectedIndex ?? Self.winnerIndex(Self.rerankFuse(logits: scores, comps: components))
+        if !finalists.indices.contains(bestIdx) || !SilhouetteEdgePolish.isFinite(finalists[bestIdx]) {
+            bestIdx = finalists.firstIndex(where: { SilhouetteEdgePolish.isFinite($0) }) ?? 0
+        }
+        guard finalists.indices.contains(bestIdx), SilhouetteEdgePolish.isFinite(finalists[bestIdx]) else {
+            return fallbackResult(selectedIndex: bestIdx)
+        }
         let bestScore = scores.indices.contains(bestIdx) ? scores[bestIdx] : -Float.greatestFiniteMagnitude
 
         let winner = finalists[bestIdx]
@@ -508,18 +547,47 @@ final class FoundationPoseEngine: @unchecked Sendable {
             throw NSError(domain: "FoundationPoseEngine", code: 6, userInfo: [NSLocalizedDescriptionKey: "Missing ScoreFeature output"])
         }
         let featsArray = try MLMultiArray(shape: [1, NSNumber(value: n), 512], dataType: .float32)
-        memcpy(featsArray.dataPointer, featOut.dataPointer, n * 512 * MemoryLayout<Float>.stride)
+        try Self.copyScoreFeatures(
+            featOut,
+            count: n,
+            to: featsArray.dataPointer.assumingMemoryBound(to: Float.self)
+        )
         let crossProvider = try MLDictionaryFeatureProvider(dictionary: [
             "feats": MLFeatureValue(multiArray: featsArray),
         ])
         let crossOut = try scoreCrossModel.prediction(from: crossProvider)
-        guard let logitsArr = crossOut.featureValue(for: "score_logit")?.multiArrayValue else {
-            throw NSError(domain: "FoundationPoseEngine", code: 7, userInfo: [NSLocalizedDescriptionKey: "Missing ScoreCross output"])
-        }
-        let ptr = logitsArr.dataPointer.assumingMemoryBound(to: Float.self)
-        var scores = [Float](repeating: -Float.greatestFiniteMagnitude, count: n)
-        for i in 0..<n { scores[i] = ptr[i] }
+        let logitsArr = crossOut.featureValue(for: "score_logit")?.multiArrayValue
+        let scores = try Self.copyScoreLogits(logitsArr, count: n)
         return (scores, components)
+    }
+
+    /// Validate and copy ScoreCross `score_logit` respecting dtype/rank/shape/strides.
+    static func copyScoreLogits(_ output: MLMultiArray?, count: Int) throws -> [Float] {
+        let invalid = NSError(
+            domain: "FoundationPoseEngine",
+            code: 7,
+            userInfo: [NSLocalizedDescriptionKey: "Missing or invalid ScoreCross output"]
+        )
+        guard let logits = output, logits.dataType == .float32, count > 0 else { throw invalid }
+        let shape = logits.shape.map { $0.intValue }
+        let strides = logits.strides.map { $0.intValue }
+        let stride: Int
+        if shape.count == 1 {
+            guard shape[0] >= count, strides.count == 1, strides[0] >= 1 else { throw invalid }
+            stride = strides[0]
+        } else if shape.count == 2 {
+            guard shape[0] == 1, shape[1] >= count,
+                  strides.count == 2, strides[1] == 1, strides[0] >= shape[1] else {
+                throw invalid
+            }
+            stride = 1
+        } else {
+            throw invalid
+        }
+        let source = logits.dataPointer.assumingMemoryBound(to: Float.self)
+        var scores = [Float](repeating: -Float.greatestFiniteMagnitude, count: count)
+        for i in 0..<count { scores[i] = source[i * stride] }
+        return scores
     }
 
     /// Bounded post-refine RGB silhouette edge polish on the single winning pose.

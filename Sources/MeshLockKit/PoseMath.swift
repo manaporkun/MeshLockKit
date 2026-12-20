@@ -93,6 +93,18 @@ public enum PoseMath {
         rotOut: SIMD3<Float>,
         meshDiameter: Float
     ) -> simd_float4x4 {
+        // Reject non-finite RefineNet deltas or a corrupted input pose before any
+        // tanh/quaternion math so a NaN never poisons downstream rendering/scoring.
+        guard transOut.x.isFinite, transOut.y.isFinite, transOut.z.isFinite,
+              rotOut.x.isFinite, rotOut.y.isFinite, rotOut.z.isFinite,
+              meshDiameter.isFinite else {
+            return poseCentered
+        }
+        for c in 0..<4 {
+            for r in 0..<4 where !poseCentered[c][r].isFinite {
+                return poseCentered
+            }
+        }
         let rotNormalizer: Float = 0.3490658503988659
         let dt = transOut * (meshDiameter * 0.5)
         let w = SIMD3<Float>(
@@ -107,15 +119,26 @@ public enum PoseMath {
             SIMD3<Float>(poseCentered.columns.2.x, poseCentered.columns.2.y, poseCentered.columns.2.z)
         )
         let rB = dR * rA
-        let rBOrtho = simd_float3x3(simd_normalize(simd_quatf(rB)))
+        let q = simd_quatf(rB)
+        guard q.real.isFinite, q.imag.x.isFinite, q.imag.y.isFinite, q.imag.z.isFinite else {
+            return poseCentered
+        }
+        let rBOrtho = simd_float3x3(simd_normalize(q))
         let tA = SIMD3<Float>(poseCentered.columns.3.x, poseCentered.columns.3.y, poseCentered.columns.3.z)
         let tB = tA + dt
-        return simd_float4x4(columns: (
+        guard tB.x.isFinite, tB.y.isFinite, tB.z.isFinite else { return poseCentered }
+        let result = simd_float4x4(columns: (
             SIMD4<Float>(rBOrtho.columns.0, 0),
             SIMD4<Float>(rBOrtho.columns.1, 0),
             SIMD4<Float>(rBOrtho.columns.2, 0),
             SIMD4<Float>(tB, 1)
         ))
+        for c in 0..<4 {
+            for r in 0..<4 where !result[c][r].isFinite {
+                return poseCentered
+            }
+        }
+        return result
     }
 
     /// Exact FoundationPose `box_3d` crop window (`CONTRACT.md §4`).

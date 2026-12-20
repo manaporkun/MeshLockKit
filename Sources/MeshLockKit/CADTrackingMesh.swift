@@ -95,10 +95,17 @@ public final class CADTrackingMesh: @unchecked Sendable {
         }
         let extent = hi - lo
         let diagonal = simd_length(extent)
+        let center = lo + (hi - lo) * 0.5
         guard diagonal.isFinite, diagonal > 1e-4 else {
             throw NSError(
                 domain: "CADTrackingMesh", code: 16,
                 userInfo: [NSLocalizedDescriptionKey: "Mesh is degenerate: bounding-box diagonal \(diagonal) must be finite and > 1e-4 m"]
+            )
+        }
+        guard center.x.isFinite, center.y.isFinite, center.z.isFinite else {
+            throw NSError(
+                domain: "CADTrackingMesh", code: 16,
+                userInfo: [NSLocalizedDescriptionKey: "Mesh is degenerate: bounding-box center is not finite"]
             )
         }
         self.vertices = vertices
@@ -107,7 +114,7 @@ public final class CADTrackingMesh: @unchecked Sendable {
         self.indices = indices
         self.minBounds = lo
         self.maxBounds = hi
-        self.modelCenter = (lo + hi) * 0.5
+        self.modelCenter = center
         self.diameter = diagonal
         self.radius = diagonal * 0.5
 
@@ -167,8 +174,8 @@ public final class CADTrackingMesh: @unchecked Sendable {
         case "char", "uchar", "int8", "uint8": return 1
         case "short", "ushort", "int16", "uint16": return 2
         case "int", "uint", "int32", "uint32", "float", "float32": return 4
-        case "double", "float64": return 8
-        default: return 4
+        case "double", "float64", "int64", "uint64": return 8
+        default: return 0
         }
     }
 
@@ -227,6 +234,12 @@ public final class CADTrackingMesh: @unchecked Sendable {
         guard isBinaryLE || isAscii else {
             throw NSError(domain: "CADTrackingMesh", code: 4, userInfo: [NSLocalizedDescriptionKey: "Only binary_little_endian or ascii PLY is supported"])
         }
+        guard vertexCount >= 0, faceCount >= 0 else {
+            throw NSError(
+                domain: "CADTrackingMesh", code: 17,
+                userInfo: [NSLocalizedDescriptionKey: "PLY element counts must be non-negative"]
+            )
+        }
 
         if isAscii {
             return try parseAsciiPLYBody(
@@ -244,6 +257,12 @@ public final class CADTrackingMesh: @unchecked Sendable {
         var propOffsets: [String: (Int, String)] = [:]
         var vertexStride = 0
         for p in vertexProps {
+            guard p.byteSize > 0 else {
+                throw NSError(
+                    domain: "CADTrackingMesh", code: 18,
+                    userInfo: [NSLocalizedDescriptionKey: "Unsupported PLY vertex property type '\(p.type)' for '\(p.name)'"]
+                )
+            }
             propOffsets[p.name] = (vertexStride, p.type)
             vertexStride += p.byteSize
         }
@@ -265,12 +284,6 @@ public final class CADTrackingMesh: @unchecked Sendable {
         let hasNormals = nxSpec != nil && nySpec != nil && nzSpec != nil
         let hasColors = rSpec != nil && gSpec != nil && bSpec != nil
 
-        guard vertexCount >= 0, faceCount >= 0 else {
-            throw NSError(
-                domain: "CADTrackingMesh", code: 17,
-                userInfo: [NSLocalizedDescriptionKey: "PLY element counts must be non-negative"]
-            )
-        }
         let bodyStart = headerRange.upperBound
         guard bodyStart <= data.count else {
             throw NSError(
@@ -305,7 +318,7 @@ public final class CADTrackingMesh: @unchecked Sendable {
                 )
             }
             let totalBytes = rawBuf.count
-            func readFloat(_ offset: Int, _ type: String) -> Float {
+            func readFloat(_ offset: Int, _ type: String, isColorChannel: Bool = false) throws -> Float {
                 switch type {
                 case "float", "float32":
                     var val: Float = 0
@@ -315,10 +328,41 @@ public final class CADTrackingMesh: @unchecked Sendable {
                     var val: Double = 0
                     memcpy(&val, base.advanced(by: offset), 8)
                     return Float(val)
+                case "char", "int8":
+                    return Float(Int8(bitPattern: base.load(fromByteOffset: offset, as: UInt8.self)))
                 case "uchar", "uint8":
-                    return Float(base.load(fromByteOffset: offset, as: UInt8.self)) / 255.0
+                    let value = Float(base.load(fromByteOffset: offset, as: UInt8.self))
+                    return isColorChannel ? value / 255.0 : value
+                case "short", "int16":
+                    var val: Int16 = 0
+                    memcpy(&val, base.advanced(by: offset), 2)
+                    return Float(Int16(littleEndian: val))
+                case "ushort", "uint16":
+                    var val: UInt16 = 0
+                    memcpy(&val, base.advanced(by: offset), 2)
+                    let value = Float(UInt16(littleEndian: val))
+                    return isColorChannel ? value / 65535.0 : value
+                case "int", "int32":
+                    var val: Int32 = 0
+                    memcpy(&val, base.advanced(by: offset), 4)
+                    return Float(Int32(littleEndian: val))
+                case "uint", "uint32":
+                    var val: UInt32 = 0
+                    memcpy(&val, base.advanced(by: offset), 4)
+                    return Float(UInt32(littleEndian: val))
+                case "int64":
+                    var val: Int64 = 0
+                    memcpy(&val, base.advanced(by: offset), 8)
+                    return Float(Int64(littleEndian: val))
+                case "uint64":
+                    var val: UInt64 = 0
+                    memcpy(&val, base.advanced(by: offset), 8)
+                    return Float(UInt64(littleEndian: val))
                 default:
-                    return 0
+                    throw NSError(
+                        domain: "CADTrackingMesh", code: 18,
+                        userInfo: [NSLocalizedDescriptionKey: "Unsupported PLY scalar type '\(type)'"]
+                    )
                 }
             }
 
@@ -331,16 +375,16 @@ public final class CADTrackingMesh: @unchecked Sendable {
                         userInfo: [NSLocalizedDescriptionKey: "Truncated binary PLY vertex record at offset \(cursor) (need \(vertexStride) bytes)"]
                     )
                 }
-                let x = readFloat(cursor + xSpec.0, xSpec.1)
-                let y = readFloat(cursor + ySpec.0, ySpec.1)
-                let z = readFloat(cursor + zSpec.0, zSpec.1)
+                let x = try readFloat(cursor + xSpec.0, xSpec.1)
+                let y = try readFloat(cursor + ySpec.0, ySpec.1)
+                let z = try readFloat(cursor + zSpec.0, zSpec.1)
                 vertices.append(SIMD3<Float>(x, y, z))
 
                 if hasNormals, let nx = nxSpec, let ny = nySpec, let nz = nzSpec {
                     let n = SIMD3<Float>(
-                        readFloat(cursor + nx.0, nx.1),
-                        readFloat(cursor + ny.0, ny.1),
-                        readFloat(cursor + nz.0, nz.1)
+                        try readFloat(cursor + nx.0, nx.1),
+                        try readFloat(cursor + ny.0, ny.1),
+                        try readFloat(cursor + nz.0, nz.1)
                     )
                     let len = simd_length(n)
                     normals.append(len > 1e-6 ? n / len : SIMD3<Float>(0, 0, 1))
@@ -350,9 +394,9 @@ public final class CADTrackingMesh: @unchecked Sendable {
 
                 if hasColors, let r = rSpec, let g = gSpec, let b = bSpec {
                     colors.append(SIMD3<Float>(
-                        readFloat(cursor + r.0, r.1),
-                        readFloat(cursor + g.0, g.1),
-                        readFloat(cursor + b.0, b.1)
+                        try readFloat(cursor + r.0, r.1, isColorChannel: true),
+                        try readFloat(cursor + g.0, g.1, isColorChannel: true),
+                        try readFloat(cursor + b.0, b.1, isColorChannel: true)
                     ))
                 } else {
                     colors.append(SIMD3<Float>(0.88, 0.89, 0.91))
@@ -493,10 +537,16 @@ public final class CADTrackingMesh: @unchecked Sendable {
         var normals: [SIMD3<Float>] = []
         var colors: [SIMD3<Float>] = []
         var indices: [UInt32] = []
-        vertices.reserveCapacity(vertexCount)
-        normals.reserveCapacity(vertexCount)
-        colors.reserveCapacity(vertexCount)
-        indices.reserveCapacity(faceCount * 3)
+        let bodyByteCount = max(0, data.count)
+        let safeVertexReserve = min(vertexCount, bodyByteCount)
+        vertices.reserveCapacity(safeVertexReserve)
+        normals.reserveCapacity(safeVertexReserve)
+        colors.reserveCapacity(safeVertexReserve)
+        if faceCount > 0 {
+            let (requested, overflow) = faceCount.multipliedReportingOverflow(by: 3)
+            let safeFaceReserve = overflow ? bodyByteCount / 3 : min(requested, bodyByteCount / 3)
+            indices.reserveCapacity(max(0, safeFaceReserve))
+        }
 
         let lines = body.split(whereSeparator: \.isNewline)
         var lineIdx = 0
@@ -504,7 +554,7 @@ public final class CADTrackingMesh: @unchecked Sendable {
             guard lineIdx < lines.count else { break }
             let cols = lines[lineIdx].split(separator: " ")
             lineIdx += 1
-            guard cols.count >= 3 else { continue }
+            guard cols.count >= 3, cols.count > max(xi.0, max(yi.0, zi.0)) else { continue }
             let x = Float(cols[xi.0]) ?? 0
             let y = Float(cols[yi.0]) ?? 0
             let z = Float(cols[zi.0]) ?? 0
@@ -531,12 +581,23 @@ public final class CADTrackingMesh: @unchecked Sendable {
             guard lineIdx < lines.count else { break }
             let cols = lines[lineIdx].split(separator: " ")
             lineIdx += 1
-            guard let nVerts = cols.first.flatMap({ Int($0) }), nVerts >= 3, cols.count >= 1 + nVerts else { continue }
-            let base = UInt32(cols[1]) ?? 0
+            guard let nVerts = cols.first.flatMap({ Int($0) }), nVerts >= 3, cols.count > 0, nVerts <= cols.count - 1 else { continue }
+            var faceVerts = [UInt32]()
+            faceVerts.reserveCapacity(nVerts)
+            var validFace = true
+            for t in 0..<nVerts {
+                guard let idx = UInt32(cols[1 + t]), Int(idx) < vertexCount else {
+                    validFace = false
+                    break
+                }
+                faceVerts.append(idx)
+            }
+            guard validFace else { continue }
+            let base = faceVerts[0]
             for t in 1..<(nVerts - 1) {
                 indices.append(base)
-                indices.append(UInt32(cols[1 + t]) ?? 0)
-                indices.append(UInt32(cols[2 + t]) ?? 0)
+                indices.append(faceVerts[t])
+                indices.append(faceVerts[t + 1])
             }
         }
         if !hasNormals {

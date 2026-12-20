@@ -118,19 +118,28 @@ def load_source(directory: Path, filename: str, download: bool = False):
     import onnx
 
     path = directory / filename
-    if download and not path.exists():
-        print(NOTICE)
-        directory.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=directory) as staging:
-            candidate = Path(staging) / filename
-            urlretrieve(
-                PINNED["url_template"].format(
-                    revision=PINNED["revision"], filename=filename
-                ),
-                candidate,
-            )
-            verified_digest(candidate)
-            candidate.replace(path)
+    if download:
+        needs_download = True
+        if path.is_file():
+            try:
+                verified_digest(path)
+            except ValueError:
+                needs_download = True
+            else:
+                needs_download = False
+        if needs_download:
+            print(NOTICE)
+            directory.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=directory) as staging:
+                candidate = Path(staging) / filename
+                urlretrieve(
+                    PINNED["url_template"].format(
+                        revision=PINNED["revision"], filename=filename
+                    ),
+                    candidate,
+                )
+                verified_digest(candidate)
+                candidate.replace(path)
     if not path.is_file():
         raise FileNotFoundError(
             f"{path} not found; pass --download to fetch the pinned ONNX release"
