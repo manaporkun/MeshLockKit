@@ -53,5 +53,11 @@ jobs:
           xcodebuild -version
           swift --version
 
-      - name: Run MeshLockKit tests (release)
+      - name: Run MeshLockKit & MeshLockARKit tests (release)
         run: swift test -c release
+
+      - name: Verify iOS build of MeshLockARKit
+        run: xcodebuild -scheme MeshLockARKit -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
+
+      - name: Verify standalone export scripts (offline)
+        run: python3 -m unittest scripts/test_export_scripts.py -v

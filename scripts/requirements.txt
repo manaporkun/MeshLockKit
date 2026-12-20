@@ -1,0 +1,6 @@
+coremltools>=8.0
+onnx>=1.16
+numpy>=1.26,<2.3
+sympy>=1.12
+torch>=2.3
+torchvision>=0.18

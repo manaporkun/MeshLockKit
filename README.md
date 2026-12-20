@@ -17,6 +17,8 @@ Given a metric Z-up CAD mesh and a synchronized RGB + metric LiDAR frame, `MeshL
 ## Capabilities
 
 - **Clean CAD input (pure Swift, zero C++):** Built-in metric Z-up loading for open formats (`.usdz`/`.usd`, `.obj`, `.stl`, `.ply`), plus direct triangle-buffer ingestion (`makePreparedMesh(vertices:normals:colors:indices:)` / `UniversalMeshLoader.normalizeAndBuildMesh`) so you can plug in any external CAD kernel or 3D engine (STEP, SolidWorks, CATIA, Assimp, RealityKit, etc.).
+- **Optional ARKit bridge (`MeshLockARKit`):** One-line `ARFrame` → `RGBDInputFrame`, `UIInterfaceOrientation` → `rotation90CW`, LiDAR session config, and RealityKit `Transform` helpers — while keeping core `MeshLockKit` 100% free of ARKit/UIKit dependencies.
+- **One-command CoreML export:** Standalone [`scripts/export_models.py`](scripts/export_models.py) converts Meta's stock DINOv2-Small-Reg4 (Apache-2.0) and NVIDIA's pinned FoundationPose ONNX release (NOML, SHA-256 verified) into ANE-ready `.mlpackage` bundles.
 - **Detection & Tap-to-Detect:** Contrastive DINOv2-Small-Reg4 detection with viewpoint voting, LiDAR foreground segmentation, and optional user tap hints (`hintSensorUV`).
 - **6DoF Registration:** Batched Metal crop rasterization, FoundationPose refinement/scoring on ANE/GPU, GPU free-space + silhouette-edge re-ranking, and opt-in multi-view verification (`alignMultiView`).
 - **Portable C99 core:** Zero-dependency SO(3)/SE(3) math, CPU rasterizer, crop packing, re-ranking, detection helpers, and Gauss-Newton tracking primitive in [`core/`](core/README.md).
@@ -29,6 +31,14 @@ Given a metric Z-up CAD mesh and a synchronized RGB + metric LiDAR frame, `MeshL
   - `FoundationPoseRefine`, `FoundationPoseScoreFeature`, `FoundationPoseScoreCross` *(NVIDIA FoundationPose ONNX release, NOML)*
   - Optional fixed-batch `FoundationPoseRefine_B16` *(falls back to `FoundationPoseRefine` if absent)*
 
+Export all five bundles locally in one command:
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r scripts/requirements.txt
+python scripts/export_models.py --out-dir ./CoreML
+```
+
 See [`docs/MODELS.md`](docs/MODELS.md) for exact tensor names, shapes, and upstream model references, and [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) for redistribution notices.
 
 ## Installation
@@ -39,11 +49,11 @@ Add `MeshLockKit` in Xcode (**File → Add Package Dependencies…**) or in `Pac
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/manaporkun/MeshLockKit.git", from: "2.0.0"),
+    .package(url: "https://github.com/manaporkun/MeshLockKit.git", from: "2.1.0"),
 ]
 ```
 
-Link `.product(name: "MeshLockKit", package: "MeshLockKit")` to your target.
+Link `.product(name: "MeshLockKit", package: "MeshLockKit")` to your target (and optionally `.product(name: "MeshLockARKit", package: "MeshLockKit")` on iOS for `ARFrame` / RealityKit helpers). In Xcode Build Settings, set `COREML_CODEGEN_LANGUAGE = None` when bundling `.mlpackage` files directly.
 
 ### Portable C99 Core (CMake)
 
@@ -56,7 +66,10 @@ See [`core/README.md`](core/README.md) for Android NDK, Linux, Windows, Unity, a
 
 ## Quick Start
 
+For a complete, copy-pasteable iOS 17+ SwiftUI + `ARView` starter app, see [`Examples/MinimalARKitApp.swift`](Examples/MinimalARKitApp.swift).
+
 ```swift
+import MeshLockARKit // optional iOS bridge for ARFrame + RealityKit
 import MeshLockKit
 
 let aligner = try MeshLockAligner(configuration: MeshLockConfig(
@@ -68,24 +81,19 @@ try aligner.loadCAD(from: cadURL) // .usdz / .usd / .obj / .stl / .ply
 // let mesh = try aligner.makePreparedMesh(vertices: v, normals: n, colors: c, indices: idx)
 // try aligner.loadPreparedMesh(mesh)
 
-let frame = RGBDInputFrame(
-    rgbBuffer: rgbPixelBuffer,     // 420f bi-planar YCbCr
-    depthBuffer: depthPixelBuffer, // Float32 LiDAR depth in metres
-    intrinsics: cameraIntrinsics,  // OpenCV K for RGB pixels
-    gravityUpInCvCam: gravityUp,   // world up in OpenCV camera axes (+X right, +Y down, +Z forward)
-    rotation90CW: rotation90CW,    // UInt32 quarter-turns (0...3) from sensor to upright display
-    timestamp: timestamp
-)
+// With MeshLockARKit (on iOS):
+let frame = try arFrame.makeMeshLockInputFrame(orientation: interfaceOrientation)
+// Or construct RGBDInputFrame(...) directly without ARKit.
 
 if let hit = try aligner.align(frame: frame, hintSensorUV: tappedSensorUV),
    let handoff = TrackerHandoffPayload.makeIfReady(
        from: hit,
        modelID: "part-01",
-       arkitWorldFromCam: worldFromCam,
-       intrinsics: cameraIntrinsics,
-       timestamp: timestamp
+       arkitWorldFromCam: arFrame.camera.transform,
+       intrinsics: frame.intrinsics,
+       timestamp: frame.timestamp
    ) {
-    // handoff.cvCamFromCAD (OpenCV) and handoff.arkitWorldFromCAD (ARKit) are ready.
+    // handoff.cvCamFromCAD (OpenCV) and handoff.realityKitTransform (ARKit/RealityKit) are ready.
 }
 ```
 
@@ -120,8 +128,9 @@ if let hit = try aligner.align(frame: frame, hintSensorUV: tappedSensorUV),
 ## Testing
 
 ```bash
-swift test -c release                            # 192 XCTests (Metal shader tests compile from source automatically)
+swift test -c release                            # 192 MeshLockKit + 3 MeshLockARKit XCTests
 swift test -c release --filter LockQualityTests  # Grade & handoff logic without model weights
+python3 -m unittest scripts/test_export_scripts.py -v  # Offline export script checks
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build && ctest --test-dir build --output-on-failure  # 335 C99 checks
 ```
 

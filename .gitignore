@@ -8,6 +8,16 @@ DerivedData/
 # CMake build directories
 build/
 
+# Python & exported model bundles (never commit weights)
+__pycache__/
+*.pyc
+.venv/
+.meshlock-onnx-cache/
+CoreML/
+*.mlpackage/
+*.mlmodelc/
+*.onnx
+
 # macOS / editor noise
 .DS_Store
 *.swp

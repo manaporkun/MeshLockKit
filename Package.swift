@@ -9,6 +9,7 @@ let package = Package(
     ],
     products: [
         .library(name: "MeshLockKit", targets: ["MeshLockKit"]),
+        .library(name: "MeshLockARKit", targets: ["MeshLockARKit"]),
     ],
     targets: [
         .target(
@@ -18,10 +19,20 @@ let package = Package(
                 .process("CropRasterizer.metal"),
             ]
         ),
+        .target(
+            name: "MeshLockARKit",
+            dependencies: ["MeshLockKit"],
+            path: "Sources/MeshLockARKit"
+        ),
         .testTarget(
             name: "MeshLockKitTests",
             dependencies: ["MeshLockKit"],
             path: "Tests/MeshLockKitTests"
+        ),
+        .testTarget(
+            name: "MeshLockARKitTests",
+            dependencies: ["MeshLockARKit", "MeshLockKit"],
+            path: "Tests/MeshLockARKitTests"
         ),
     ]
 )

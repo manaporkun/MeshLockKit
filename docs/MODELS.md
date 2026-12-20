@@ -14,6 +14,18 @@
 
 Both `.mlmodelc` (precompiled) and `.mlpackage` (auto-compiled and cached on first load) formats are accepted.
 
+## One-Command Model Export
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r scripts/requirements.txt
+python scripts/export_models.py --out-dir ./CoreML
+```
+
+This downloads Meta's stock DINOv2-Small-Reg4 (`dinov2_vits14_reg`, **Apache-2.0**) and the NVIDIA FoundationPose pinned ONNX release (`18d8309afc9790cddc03a1d50bc69954dc058693`, **NOML**, SHA-256 verified), then outputs all five `.mlpackage` bundles (`DINOv2Small.mlpackage`, `FoundationPoseRefine.mlpackage`, `FoundationPoseRefine_B16.mlpackage`, `FoundationPoseScoreFeature.mlpackage`, `FoundationPoseScoreCross.mlpackage`) into `./CoreML`. Drag those bundles into Xcode or pass `./CoreML` to `MeshLockConfig(coreMLDirectory:)`. The FoundationPose exporter also writes `NOTICE.txt` for NOML §3.1 redistribution.
+
+Individual exporters are available for targeted rebuilds: `python scripts/export_dinov2_coreml.py --out-dir ./CoreML` and `python scripts/export_foundationpose_onnx.py --download --out-dir ./CoreML` (see `--help` for `--only`, `--skip-b16`, `--verify`, `--backbone`, and other options).
+
 ## Tensor & Coordinate Conventions
 
 - **Crop tensors (`[B, 6, 160, 160]`):** Channels `0...2` are RGB in `[0, 1]`; channels `3...5` are centered-object-frame XYZ coordinates normalized by mesh radius (`(p_cam - t_hypothesis) / radius`), zeroed where depth is invalid or `|norm| >= 2`.
