@@ -171,8 +171,10 @@ extension FoundationPoseEngine {
     /// Keep only the best translation per rotation so nearby offsets cannot inflate consensus.
     func rankOrientationsScored(
         frame: GPUFrameSnapshot, seed: SIMD3<Float>, gravity: SIMD3<Float>, sphere: Bool,
-        culling: FastPoseCulling = .disabled
+        culling: FastPoseCulling = .disabled,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> [(pose: simd_float4x4, rank: Float)] {
+        if shouldCancel?() == true { throw CancellationError() }
         let rotations = PoseMath.makeHybridRotationGrid(
             gravityUpInCvCam: sphere ? SIMD3(0, 0, 1) : gravity,
             uprightYaws: sphere ? 0 : Self.uprightYaws, sphereViews: sphere ? 64 : 0, inplaneSteps: 1
@@ -189,6 +191,7 @@ extension FoundationPoseEngine {
         var ranked = [(pose: simd_float4x4, rank: Float)]()
         ranked.reserveCapacity(views.count * rollCount)
         for i in stride(from: 0, to: views.count, by: renderer.maxBatch) {
+            if shouldCancel?() == true { throw CancellationError() }
             let batch = Array(views[i..<min(i + renderer.maxBatch, views.count)])
             let matches = try renderer.renderAndSearchTranslations(
                 mesh: mesh, frame: frame, poses: batch, cropRatio: scoreCropRatio,
@@ -271,15 +274,20 @@ extension FoundationPoseEngine {
     func registerAnyOrientation(
         frame: GPUFrameSnapshot, ranked: [(pose: simd_float4x4, rank: Float)],
         shortlist: [simd_float4x4]?, evaluated: Int, start: CFAbsoluteTime,
-        optimizeFallback: Bool, applyEdgePolish: Bool = true, stop: inout FastShortlistStop?
+        optimizeFallback: Bool, applyEdgePolish: Bool = true, stop: inout FastShortlistStop?,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> RegistrationResult? {
+        if shouldCancel?() == true { throw CancellationError() }
         let starts = shortlist ?? ranked.prefix(16).map(\.pose)
         guard starts.count == 16 else { return nil }
         let checkFallback = optimizeFallback && shortlist != nil
         var refined = starts
         if shortlist != nil {
-            refined = try refineBatchedB16(frame: frame, poses: starts, iterations: 1)
+            refined = try refineBatchedB16(
+                frame: frame, poses: starts, iterations: 1, shouldCancel: shouldCancel
+            )
             if checkFallback {
+                if shouldCancel?() == true { throw CancellationError() }
                 let initial = try renderer.renderAndPackBatchFusedRerank(
                     mesh: mesh, frame: frame, posesCentered: refined,
                     cropRatio: scoreCropRatio, zInvalidThreshold: 0.1,
@@ -291,10 +299,14 @@ extension FoundationPoseEngine {
                 }
             }
         }
-        refined = try refineBatchedB16(frame: frame, poses: refined, iterations: 2)
-        let (scores, components) = try scorePosesBatched(
-            frame: frame, poses: refined, rerank: true, skipImpossibleShortlist: checkFallback
+        refined = try refineBatchedB16(
+            frame: frame, poses: refined, iterations: 2, shouldCancel: shouldCancel
         )
+        let (scores, components) = try scorePosesBatched(
+            frame: frame, poses: refined, rerank: true, skipImpossibleShortlist: checkFallback,
+            shouldCancel: shouldCancel
+        )
+        if shouldCancel?() == true { throw CancellationError() }
         guard !scores.isEmpty else {
             stop = .beforeScoring
             return nil
@@ -311,6 +323,7 @@ extension FoundationPoseEngine {
         var agreement = Self.supportCount(for: winner, among: support)
         var probes: [simd_float4x4] = []
         for (pose, rank) in ranked.dropFirst(shortlist == nil ? refined.count : 0) {
+            if shouldCancel?() == true { throw CancellationError() }
             if agreement >= 3 || support.count == refined.count + 5 { break }
             let cosine = Self.rotationCosine(pose, winner)
             guard cosine > cos(40 * Float.pi / 180), cosine < cos(15 * Float.pi / 180),
@@ -391,8 +404,10 @@ extension FoundationPoseEngine {
     func probeLocalBasinConsensus(
         frame: GPUFrameSnapshot,
         winnerCentered: simd_float4x4,
-        initialAgreement: Int
+        initialAgreement: Int,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> Int {
+        if shouldCancel?() == true { throw CancellationError() }
         var agreement = initialAgreement
         guard agreement < 3 else { return agreement }
         let probeAxes: [(axis: SIMD3<Float>, translation: SIMD3<Float>)] = [
@@ -407,6 +422,7 @@ extension FoundationPoseEngine {
             SIMD3(winnerCentered.columns.2.x, winnerCentered.columns.2.y, winnerCentered.columns.2.z)
         )
         for (index, probe) in probeAxes.enumerated() {
+            if shouldCancel?() == true { throw CancellationError() }
             if agreement >= 3 { break }
             let angle: Float = (index % 2 == 0 ? 24 : -24) * Float.pi / 180
             let rotated = baseRotation * simd_float3x3(simd_quatf(angle: angle, axis: probe.axis))
@@ -417,6 +433,7 @@ extension FoundationPoseEngine {
                 winnerCentered.columns.3 + SIMD4<Float>(probe.translation * 0.012, 0)
             ))
             for _ in 0..<3 {
+                if shouldCancel?() == true { throw CancellationError() }
                 pose = try refineSingleB1(frame: frame, poseCentered: pose)
             }
             if Self.agreesLocally(pose, with: winnerCentered) {
@@ -584,15 +601,22 @@ extension FoundationPoseEngine {
         frame: GPUFrameSnapshot,
         ranked: [simd_float4x4],
         start: CFAbsoluteTime,
-        applyEdgePolish: Bool = true
+        applyEdgePolish: Bool = true,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> RegistrationResult? {
+        if shouldCancel?() == true { throw CancellationError() }
         let starts = Self.uprightShortlist(ranked)
         guard starts.count == 16 else { return nil }
 
         // Single B=16 batch x 3 RefineNet iterations (~108 ms on ANE) + one batched
         // ScoreFeature/ScoreCross + fused GPU rerank pass (~30 ms).
-        let refined = try refineBatchedB16(frame: frame, poses: starts, iterations: 3)
-        let (scores, components) = try scorePosesBatched(frame: frame, poses: refined, rerank: true)
+        let refined = try refineBatchedB16(
+            frame: frame, poses: starts, iterations: 3, shouldCancel: shouldCancel
+        )
+        let (scores, components) = try scorePosesBatched(
+            frame: frame, poses: refined, rerank: true, shouldCancel: shouldCancel
+        )
+        if shouldCancel?() == true { throw CancellationError() }
         guard scores.count == refined.count,
               components.count == refined.count,
               scores.allSatisfy(\.isFinite) else { return nil }
@@ -616,13 +640,17 @@ extension FoundationPoseEngine {
                winComp, agreement: 3, score: winScore, opposingFusedMargin: opposingMargin
            ) {
             let probedAgreement = try probeLocalBasinConsensus(
-                frame: frame, winnerCentered: winner, initialAgreement: agreement
+                frame: frame,
+                winnerCentered: winner,
+                initialAgreement: agreement,
+                shouldCancel: shouldCancel
             )
             if probedAgreement > agreement {
                 support.append(contentsOf: repeatElement(winner, count: probedAgreement - agreement))
                 agreement = probedAgreement
             }
         }
+        if shouldCancel?() == true { throw CancellationError() }
 
         guard Self.passesUprightGate(
             winComp, agreement: agreement, score: winScore, opposingFusedMargin: opposingMargin

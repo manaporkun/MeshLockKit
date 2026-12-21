@@ -32,6 +32,9 @@ public final class MeshLockAligner: @unchecked Sendable {
     public var logger: MeshLockLogSink?
 
     let pipelineLock = NSRecursiveLock()
+    /// Dedicated serial queue used by the async/await wrappers to keep heavy SDK work
+    /// off the caller's actor and off the Swift cooperative thread pool.
+    let asyncQueue = DispatchQueue(label: "MeshLockKit.MeshLockAligner.Async", qos: .userInitiated)
     private let device: MTLDevice
     private var renderer: MetalCropRenderer?
     private var engine: FoundationPoseEngine?
@@ -55,16 +58,20 @@ public final class MeshLockAligner: @unchecked Sendable {
 
     public init(configuration: MeshLockConfig = MeshLockConfig()) throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
-            throw NSError(
-                domain: "MeshLockAligner", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Metal device unavailable on this system"]
-            )
+            throw MeshLockError.metalUnavailable
         }
         self.configuration = configuration
         self.presetSpec = configuration.preset.resolvedSpec()
         self.logger = configuration.logger
         self.device = device
         self.activeDetectorDirectory = configuration.coreMLDirectory
+    }
+
+    /// Cooperative cancellation checkpoint for synchronous stages.
+    func checkCancellation(_ shouldCancel: (() -> Bool)?) throws {
+        if shouldCancel?() == true {
+            throw CancellationError()
+        }
     }
 
     /// Internal read access for tests verifying pre-load detector directory preservation.
@@ -156,33 +163,26 @@ public final class MeshLockAligner: @unchecked Sendable {
         indices: [UInt32]
     ) throws -> CADTrackingMesh {
         guard !vertices.isEmpty else {
-            throw NSError(
-                domain: "MeshLockAligner", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Prepared mesh vertices must not be empty"]
-            )
+            throw MeshLockError.invalidPreparedMesh("vertices must not be empty")
         }
         guard normals.count == vertices.count else {
-            throw NSError(
-                domain: "MeshLockAligner", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Prepared mesh normals count \(normals.count) does not match vertices count \(vertices.count)"]
+            throw MeshLockError.invalidPreparedMesh(
+                "normals count \(normals.count) does not match vertices count \(vertices.count)"
             )
         }
         guard colors.count == vertices.count else {
-            throw NSError(
-                domain: "MeshLockAligner", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Prepared mesh colors count \(colors.count) does not match vertices count \(vertices.count)"]
+            throw MeshLockError.invalidPreparedMesh(
+                "colors count \(colors.count) does not match vertices count \(vertices.count)"
             )
         }
         guard indices.count >= 3, indices.count % 3 == 0 else {
-            throw NSError(
-                domain: "MeshLockAligner", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Prepared mesh indices must contain a positive whole number of triangles; got \(indices.count) indices"]
+            throw MeshLockError.invalidPreparedMesh(
+                "indices must contain a positive whole number of triangles; got \(indices.count) indices"
             )
         }
         for index in indices where Int(index) >= vertices.count {
-            throw NSError(
-                domain: "MeshLockAligner", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Prepared mesh index \(index) is out of range 0..<\(vertices.count)"]
+            throw MeshLockError.invalidPreparedMesh(
+                "index \(index) is out of range 0..<\(vertices.count)"
             )
         }
         return try CADTrackingMesh(
@@ -252,16 +252,41 @@ public final class MeshLockAligner: @unchecked Sendable {
             activeDetector = detector
             activeRenderer = renderer
         } else {
-            let engine = try FoundationPoseEngine(
-                mesh: mesh, device: device, coreMLDirectory: coreMLDirectory
-            )
-            let detector = try DINOv2CadDetector(
-                mesh: mesh,
-                renderer: engine.renderer,
-                coreMLDirectory: coreMLDirectory,
-                modelName: configuration.detectorModelName,
-                templates: templates
-            )
+            let engine: FoundationPoseEngine
+            do {
+                engine = try FoundationPoseEngine(
+                    mesh: mesh, device: device, coreMLDirectory: coreMLDirectory
+                )
+            } catch let error as MeshLockError {
+                throw error
+            } catch {
+                throw MeshLockError.coreMLLoadFailed(
+                    model: "FoundationPose",
+                    underlying: error.localizedDescription
+                )
+            }
+            let detector: DINOv2CadDetector
+            do {
+                detector = try DINOv2CadDetector(
+                    mesh: mesh,
+                    renderer: engine.renderer,
+                    coreMLDirectory: coreMLDirectory,
+                    modelName: configuration.detectorModelName,
+                    templates: templates
+                )
+            } catch let error as MeshLockError {
+                throw error
+            } catch {
+                // Keep template-bank / snapshot validation errors distinct from CoreML bundle load errors.
+                let ns = error as NSError
+                if ns.domain == "TemplateBank" || ns.domain == "DINOv2CadDetector" && ns.code != 1 {
+                    throw error
+                }
+                throw MeshLockError.coreMLLoadFailed(
+                    model: configuration.detectorModelName,
+                    underlying: error.localizedDescription
+                )
+            }
             self.renderer = engine.renderer
             self.engine = engine
             self.detector = detector
@@ -319,10 +344,7 @@ public final class MeshLockAligner: @unchecked Sendable {
         defer { pipelineLock.unlock() }
         let (detector, renderer) = try requirePipeline()
         guard let mesh = activeMesh else {
-            throw NSError(
-                domain: "MeshLockAligner", code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "No CAD model loaded. Call loadCAD(from:), loadBundledPLY(url:), or loadPreparedMesh(_:) first."]
-            )
+            throw MeshLockError.noActiveMesh
         }
         let t0 = CFAbsoluteTimeGetCurrent()
         try detector.applyTemplateBank(source, mesh: mesh, renderer: renderer)
@@ -353,10 +375,7 @@ public final class MeshLockAligner: @unchecked Sendable {
         defer { pipelineLock.unlock() }
         let (detector, _) = try requirePipeline()
         guard let mesh = activeMesh else {
-            throw NSError(
-                domain: "MeshLockAligner", code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "No CAD model loaded. Call loadCAD(from:), loadBundledPLY(url:), or loadPreparedMesh(_:) first."]
-            )
+            throw MeshLockError.noActiveMesh
         }
         return try detector.buildTemplateBank(from: snapshots, objectDiameter: mesh.diameter)
     }
@@ -379,11 +398,7 @@ public final class MeshLockAligner: @unchecked Sendable {
 
         let requestedName = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !requestedName.isEmpty else {
-            throw NSError(
-                domain: "MeshLockAligner",
-                code: 4,
-                userInfo: [NSLocalizedDescriptionKey: "Detector model name cannot be empty"]
-            )
+            throw MeshLockError.invalidInput("Detector model name cannot be empty")
         }
 
         let previousName = configuration.detectorModelName
@@ -485,22 +500,17 @@ public final class MeshLockAligner: @unchecked Sendable {
                 let restoreError = error
                 self.activeTemplateSource = nil
                 self.activeDetectorDirectory = previousDirectory
-                throw NSError(
-                    domain: "MeshLockAligner",
-                    code: 4,
-                    userInfo: [
-                        NSLocalizedDescriptionKey: "Failed to switch detector to \(requestedName): \(switchError.localizedDescription) (rollback to \(previousName) also failed: \(restoreError.localizedDescription))",
-                        NSUnderlyingErrorKey: switchError,
-                    ]
+                throw MeshLockError.coreMLLoadFailed(
+                    model: requestedName,
+                    underlying: "\(switchError.localizedDescription) (rollback to \(previousName) also failed: \(restoreError.localizedDescription))"
                 )
             }
-            throw NSError(
-                domain: "MeshLockAligner",
-                code: 4,
-                userInfo: [
-                    NSLocalizedDescriptionKey: "Failed to switch detector to \(requestedName): \(switchError.localizedDescription)",
-                    NSUnderlyingErrorKey: switchError,
-                ]
+            if let missing = switchError as? MeshLockError {
+                throw missing
+            }
+            throw MeshLockError.coreMLLoadFailed(
+                model: requestedName,
+                underlying: switchError.localizedDescription
             )
         }
     }
@@ -596,10 +606,7 @@ public final class MeshLockAligner: @unchecked Sendable {
             guard let snapshot = try makeSnapshot(
                 frame: frame, renderer: renderer, includeDepth: includeDepth
             ) else {
-                throw NSError(
-                    domain: "MeshLockAligner", code: 2,
-                    userInfo: [NSLocalizedDescriptionKey: "Failed to upload RGB-D frame to GPU"]
-                )
+                throw MeshLockError.gpuUploadFailed("snapshot upload returned nil")
             }
             return try body(snapshot)
         }
@@ -607,10 +614,7 @@ public final class MeshLockAligner: @unchecked Sendable {
 
     func requirePipeline() throws -> (DINOv2CadDetector, MetalCropRenderer) {
         guard let detector, let renderer else {
-            throw NSError(
-                domain: "MeshLockAligner", code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "No CAD model loaded. Call loadCAD(from:) or loadBundledPLY(url:) first."]
-            )
+            throw MeshLockError.noActiveMesh
         }
         return (detector, renderer)
     }
@@ -618,10 +622,7 @@ public final class MeshLockAligner: @unchecked Sendable {
     func requireFullPipeline() throws -> (DINOv2CadDetector, MetalCropRenderer, FoundationPoseEngine) {
         let (detector, renderer) = try requirePipeline()
         guard let engine else {
-            throw NSError(
-                domain: "MeshLockAligner", code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "No CAD model loaded. Call loadCAD(from:) or loadBundledPLY(url:) first."]
-            )
+            throw MeshLockError.noActiveMesh
         }
         return (detector, renderer, engine)
     }

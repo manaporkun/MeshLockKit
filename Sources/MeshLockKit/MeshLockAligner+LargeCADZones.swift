@@ -347,8 +347,10 @@ extension MeshLockAligner {
         renderer: MetalCropRenderer,
         engine: FoundationPoseEngine,
         fullMesh: CADTrackingMesh,
-        progress: ((Float) -> Void)?
+        progress: ((Float) -> Void)?,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> AlignmentResult? {
+        try checkCancellation(shouldCancel)
         guard cadZones.count >= 2, let fullBank = fullTemplateBank else { return nil }
 
         // Always restore the full-CAD mesh and template bank before returning or throwing.
@@ -475,6 +477,7 @@ extension MeshLockAligner {
         // shortlisted zone in rank order. Stop immediately once any zone hits `.trackerReady`.
         let passAWeight: Float = canEscalate ? 0.60 : 1.0
         for (slotIdx, route) in shortlist.enumerated() {
+            try checkCancellation(shouldCancel)
             let pZone = cadZones[route.zoneIndex]
             try detector.applyTemplateBank(.precomputed(pZone.templateBank), mesh: pZone.zone.mesh, renderer: renderer)
             engine.setActiveMesh(pZone.zone.mesh)
@@ -491,7 +494,8 @@ extension MeshLockAligner {
                 renderer: renderer,
                 engine: engine,
                 runConsensusRescue: canEscalate,
-                progress: { frac in progress?(slotStart + slotSpan * frac) }
+                progress: { frac in progress?(slotStart + slotSpan * frac) },
+                shouldCancel: shouldCancel
             ) else {
                 continue
             }
@@ -534,6 +538,7 @@ extension MeshLockAligner {
             }
             let escalateList = Array(sortedForEscalation.prefix(2))
             for (escIdx, cand) in escalateList.enumerated() {
+                try checkCancellation(shouldCancel)
                 let pZone = cand.preparedZone
                 try detector.applyTemplateBank(.precomputed(pZone.templateBank), mesh: pZone.zone.mesh, renderer: renderer)
                 engine.setActiveMesh(pZone.zone.mesh)
@@ -553,7 +558,8 @@ extension MeshLockAligner {
                     speed: .full,
                     priorRotations: cand.detection.priorRotations,
                     escalatedFull: true,
-                    progress: { frac in progress?(escStart + escSpan * frac) }
+                    progress: { frac in progress?(escStart + escSpan * frac) },
+                    shouldCancel: shouldCancel
                 )
                 var fullQuality = LockQualityMetrics(
                     scoreNetLogit: fullReg.bestScore,
@@ -566,12 +572,14 @@ extension MeshLockAligner {
                     agreeingHypotheses: fullReg.agreeingHypotheses
                 )
                 totalHypotheses += fullReg.hypothesesEvaluated
+                try checkCancellation(shouldCancel)
                 _ = try tryFastConsensusRescue(
                     frame: maskedSnapshot,
                     registration: fullReg,
                     quality: &fullQuality,
                     engine: engine,
-                    tag: "ZoneFull"
+                    tag: "ZoneFull",
+                    shouldCancel: shouldCancel
                 )
                 let allowFull = fullQuality.evaluateGrade() != .trackerReady
                     || Self.passesEscalatedHandoffConfidence(fullQuality)

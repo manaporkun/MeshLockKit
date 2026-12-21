@@ -30,18 +30,18 @@ extension MeshLockAligner {
     public func alignMultiView(
         frames: [PositionedRGBDFrame],
         config: MultiViewAlignmentConfig = MultiViewAlignmentConfig(),
-        progress: ((Float) -> Void)? = nil
+        progress: ((Float) -> Void)? = nil,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> MultiViewAlignmentResult? {
         pipelineLock.lock()
         defer { pipelineLock.unlock() }
+        try checkCancellation(shouldCancel)
         let start = CFAbsoluteTimeGetCurrent()
         guard !frames.isEmpty else {
-            throw NSError(
-                domain: "MeshLockAligner", code: 5,
-                userInfo: [NSLocalizedDescriptionKey: "alignMultiView requires at least one positioned frame"]
-            )
+            throw MeshLockError.invalidInput("alignMultiView requires at least one positioned frame")
         }
         let (detector, renderer, engine) = try requireFullPipeline()
+        try checkCancellation(shouldCancel)
         var snapshots: [GPUFrameSnapshot] = []
         var activeViews: [MultiViewActiveView] = []
         func releaseSnapshotsAndFlush() {
@@ -63,7 +63,10 @@ extension MeshLockAligner {
 
         func singleFrameFallback(reason: String) throws -> MultiViewAlignmentResult? {
             releaseSnapshotsAndFlush()
-            guard let single = try align(frame: reference.frame) else { return nil }
+            try checkCancellation(shouldCancel)
+            guard let single = try align(
+                frame: reference.frame, progress: progress, shouldCancel: shouldCancel
+            ) else { return nil }
             let totalMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
             let arkitWorld = PoseMath.arkitWorldFromCAD(
                 arkitWorldFromCam: reference.arkitWorldFromCam,
@@ -135,13 +138,11 @@ extension MeshLockAligner {
         // Upload GPU snapshots for the selected views.
         snapshots.reserveCapacity(localCount)
         for positioned in localFrames {
+            try checkCancellation(shouldCancel)
             guard let snapshot = try makeSnapshot(
                 frame: positioned.frame, renderer: renderer, includeDepth: true
             ) else {
-                throw NSError(
-                    domain: "MeshLockAligner", code: 2,
-                    userInfo: [NSLocalizedDescriptionKey: "Failed to upload RGB-D frame to GPU"]
-                )
+                throw MeshLockError.gpuUploadFailed("snapshot upload returned nil")
             }
             snapshots.append(snapshot)
         }
@@ -154,6 +155,7 @@ extension MeshLockAligner {
         var detections: [DINOv2CadDetector.DetectionResult?] = []
         detections.reserveCapacity(localCount)
         for k in 0..<localCount {
+            try checkCancellation(shouldCancel)
             let f = localFrames[k].frame
             var bestDet = try detector.detect(
                 gpuFrame: snapshots[k],
@@ -168,6 +170,7 @@ extension MeshLockAligner {
             if k == 0, let first = bestDet,
                first.shouldProbeOtherRotations(minimum: minPeak, objectDiameter: engine.mesh.diameter) {
                 for step in 1..<4 {
+                    try checkCancellation(shouldCancel)
                     if let d = try detector.detect(
                         gpuFrame: snapshots[k],
                         depthBuffer: f.depthBuffer,
@@ -275,6 +278,7 @@ extension MeshLockAligner {
 
         // 3. Fast single-pass proposal on the reference view (no single-frame Full
         // escalation and no single-view edge polish).
+        try checkCancellation(shouldCancel)
         let fastReg = try engine.register(
             frame: activeViews[0].snapshot,
             seedCentersCam: activeViews[0].detection.seedCentersCam,
@@ -284,8 +288,10 @@ extension MeshLockAligner {
             fastPoseCulling: configuration.fastPoseCulling,
             optimizeFastFallback: configuration.optimizeFastFallback,
             applyEdgePolish: false,
-            progress: { fraction in progress?(0.35 * fraction) }
+            progress: { fraction in progress?(0.35 * fraction) },
+            shouldCancel: shouldCancel
         )
+        try checkCancellation(shouldCancel)
         let plan = MultiViewLogic.proposalClusterAndFlipPlan(
             finalistPoses: fastReg.finalistPoses,
             scores: fastReg.finalistScores,
@@ -294,10 +300,12 @@ extension MeshLockAligner {
         )
         var refinedFlips: [simd_float4x4] = []
         if !plan.flips.isEmpty {
+            try checkCancellation(shouldCancel)
             let refined = try engine.refineMultiViewPoses(
                 frame: activeViews[0].snapshot,
                 posesCentered: plan.flips,
-                iterations: 2
+                iterations: 2,
+                shouldCancel: shouldCancel
             )
             refinedFlips = refined.count == plan.flips.count ? refined : plan.flips
         }
@@ -313,20 +321,24 @@ extension MeshLockAligner {
         let proposalMs = (CFAbsoluteTimeGetCurrent() - proposalStart) * 1000.0
 
         // 4. Multi-view parallax verification: one B=16 rerank + ScoreNet batch per view.
+        try checkCancellation(shouldCancel)
         let verifyStart = CFAbsoluteTimeGetCurrent()
         let (refLogits, refComps) = try engine.scoreMultiViewPoses(
             frame: activeViews[0].snapshot,
-            posesCentered: verificationBatch
+            posesCentered: verificationBatch,
+            shouldCancel: shouldCancel
         )
         let refFused = FoundationPoseEngine.precisionFuse(logits: refLogits, comps: refComps)
         var supportBatches: [MultiViewLogic.ViewScoreBatch] = []
         supportBatches.reserveCapacity(activeViews.count - 1)
         for k in 1..<activeViews.count {
+            try checkCancellation(shouldCancel)
             let view = activeViews[k]
             let posesInView = verificationBatch.map { view.relativeTransform * $0 }
             let (logitsV, compsV) = try engine.scoreMultiViewPoses(
                 frame: view.snapshot,
-                posesCentered: posesInView
+                posesCentered: posesInView,
+                shouldCancel: shouldCancel
             )
             supportBatches.append(MultiViewLogic.makeViewScoreBatch(
                 logits: logitsV, components: compsV
@@ -427,6 +439,7 @@ extension MeshLockAligner {
 
         // Optional escalation only when the multi-view-graded winner still is not Ready.
         if config.allowFallbackEscalation && currentState.effectiveGrade != .trackerReady {
+            try checkCancellation(shouldCancel)
             didAttemptEscalation = true
             preEscalationGrade = currentState.effectiveGrade
             let fullReg = try engine.register(
@@ -436,8 +449,10 @@ extension MeshLockAligner {
                 speed: .full,
                 priorRotations: activeViews[0].detection.priorRotations,
                 applyEdgePolish: false,
-                progress: { fraction in progress?(0.45 + 0.30 * fraction) }
+                progress: { fraction in progress?(0.45 + 0.30 * fraction) },
+                shouldCancel: shouldCancel
             )
+            try checkCancellation(shouldCancel)
             extraHypotheses += fullReg.hypothesesEvaluated
             let fullWinnerCentered = PoseMath.centeredPose(
                 fromOriginal: fullReg.cvCamFromCAD, modelCenter: engine.mesh.modelCenter
@@ -445,10 +460,13 @@ extension MeshLockAligner {
             var fullSupportLogits: [Float] = []
             var fullSupportComps: [RerankComponents] = []
             for k in 1..<activeViews.count {
+                try checkCancellation(shouldCancel)
                 let view = activeViews[k]
                 let poseInView = view.relativeTransform * fullWinnerCentered
                 let (logitsV, compsV) = try engine.scoreMultiViewPoses(
-                    frame: view.snapshot, posesCentered: [poseInView]
+                    frame: view.snapshot,
+                    posesCentered: [poseInView],
+                    shouldCancel: shouldCancel
                 )
                 fullSupportLogits.append(logitsV.first ?? -Float.greatestFiniteMagnitude)
                 fullSupportComps.append(
@@ -486,6 +504,7 @@ extension MeshLockAligner {
         var polishMs = 0.0
         var usedMultiViewEdgePolish = false
         if config.enableMultiViewEdgePolish {
+            try checkCancellation(shouldCancel)
             let polishStart = CFAbsoluteTimeGetCurrent()
             let polishViews: [MultiViewPolishView] = activeViews.enumerated().map { slot, view in
                 MultiViewPolishView(
@@ -522,6 +541,7 @@ extension MeshLockAligner {
             }
             polishMs = (CFAbsoluteTimeGetCurrent() - polishStart) * 1000.0
         }
+        try checkCancellation(shouldCancel)
         progress?(1.0)
 
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0

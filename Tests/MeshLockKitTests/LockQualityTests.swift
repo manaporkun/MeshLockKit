@@ -373,6 +373,50 @@ final class LockQualityTests: XCTestCase {
         )
     }
 
+    func testDiagnosticReasonsEmitExpectedPrefixTokensPerGateAndEmptyWhenReady() {
+        // Ready locks (including borderline-violation ready) emit no diagnostic reasons.
+        let cleanReady = metrics(agreement: 5, burstAccepted: 3, burstTotal: 3, burstJitter: 2.0)
+        XCTAssertEqual(cleanReady.evaluateGrade(), .trackerReady)
+        XCTAssertTrue(cleanReady.diagnosticReasons.isEmpty)
+
+        let borderlineReady = metrics(
+            score: -19.14, inlier: 0.647, violation: 0.1605, edge: 0.251, agreement: 8
+        )
+        XCTAssertEqual(borderlineReady.evaluateGrade(), .trackerReady)
+        XCTAssertTrue(borderlineReady.diagnosticReasons.isEmpty)
+
+        // Each failing gate emits its documented prefix token.
+        let validDepthReasons = metrics(validDepth: 0.10).diagnosticReasons
+        XCTAssertEqual(validDepthReasons.count, 1)
+        XCTAssertTrue(validDepthReasons[0].hasPrefix("valid_depth "))
+
+        let violRejectReasons = metrics(violation: 0.40).diagnosticReasons
+        XCTAssertEqual(violRejectReasons.count, 1)
+        XCTAssertTrue(violRejectReasons[0].hasPrefix("viol "))
+        XCTAssertTrue(violRejectReasons[0].contains("(reject)"))
+
+        let violMarginalReasons = metrics(violation: 0.22).diagnosticReasons
+        XCTAssertEqual(violMarginalReasons.count, 1)
+        XCTAssertTrue(violMarginalReasons[0].hasPrefix("viol "))
+        XCTAssertFalse(violMarginalReasons[0].contains("(reject)"))
+
+        let inlierReasons = metrics(inlier: 0.45).diagnosticReasons
+        XCTAssertEqual(inlierReasons.count, 1)
+        XCTAssertTrue(inlierReasons[0].hasPrefix("inlier "))
+
+        let edgeReasons = metrics(edge: 0.05).diagnosticReasons
+        XCTAssertEqual(edgeReasons.count, 1)
+        XCTAssertTrue(edgeReasons[0].hasPrefix("edge "))
+
+        let fitReasons = metrics(agreement: 2).diagnosticReasons
+        XCTAssertEqual(fitReasons.count, 1)
+        XCTAssertTrue(fitReasons[0].hasPrefix("fit "))
+
+        let burstReasons = metrics(burstAccepted: 1, burstTotal: 3, burstJitter: 20.0).diagnosticReasons
+        XCTAssertEqual(burstReasons.count, 1)
+        XCTAssertTrue(burstReasons[0].hasPrefix("burst "))
+    }
+
     func testWrongCADAndCatastrophicMismatchProfilesAreRejected() {
         // Unconditional low-inlier reject (< 0.16) even when ScoreNet logit is non-negative / OOD.
         XCTAssertEqual(

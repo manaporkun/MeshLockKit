@@ -16,13 +16,18 @@ extension MeshLockAligner {
     /// Ultra-fast (~3.5 ms) single-pass contrastive DINOv2 presence check for
     /// hands-free auto-lock watch loops. Returns the peak CAD similarity over
     /// patches with valid LiDAR depth (0 when nothing plausible is visible).
-    public func quickPresenceCheck(frame: RGBDInputFrame) throws -> Float {
+    public func quickPresenceCheck(
+        frame: RGBDInputFrame,
+        shouldCancel: (() -> Bool)? = nil
+    ) throws -> Float {
         pipelineLock.lock()
         defer { pipelineLock.unlock() }
+        try checkCancellation(shouldCancel)
         let (detector, renderer) = try requirePipeline()
         let peak = try withOptionalSnapshot(
             frame: frame, renderer: renderer, includeDepth: false
         ) { snapshot -> Float in
+            try checkCancellation(shouldCancel)
             if cadZones.count >= 2, let fullMesh = activeMesh {
                 let directZonesOnly = fullMesh.diameter > CADZonePartitionConfig.default.directZoneRoutingDiameterMeters
                 let scored = try detector.scoreZonesSinglePass(
@@ -43,6 +48,7 @@ extension MeshLockAligner {
                 rotation90CW: frame.rotation90CW
             )
         }
+        try checkCancellation(shouldCancel)
         guard let peak else { return 0 }
         logger?.log(.debug, category: .detect, "Quick presence check", metrics: ["peak": Double(peak)])
         return peak
@@ -58,13 +64,16 @@ extension MeshLockAligner {
         frame: RGBDInputFrame,
         hintSensorUV: SIMD2<Float>? = nil,
         speed: RegistrationSpeed? = nil,
-        progress: ((Float) -> Void)? = nil
+        progress: ((Float) -> Void)? = nil,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> AlignmentResult? {
         pipelineLock.lock()
         defer { pipelineLock.unlock() }
+        try checkCancellation(shouldCancel)
         let validHint = DINOv2CadDetector.validHintSensorUV(hintSensorUV)
         let effectiveSpeed = speed ?? presetSpec.defaultRegistrationSpeed
         let (detector, renderer, engine) = try requireFullPipeline()
+        try checkCancellation(shouldCancel)
         return try withRequiredSnapshot(frame: frame, renderer: renderer, includeDepth: true) { snapshot in
             try alignWithSnapshot(
                 frame: frame,
@@ -74,7 +83,8 @@ extension MeshLockAligner {
                 detector: detector,
                 renderer: renderer,
                 engine: engine,
-                progress: progress
+                progress: progress,
+                shouldCancel: shouldCancel
             )
         }
     }
@@ -98,8 +108,10 @@ extension MeshLockAligner {
         detector: DINOv2CadDetector,
         renderer: MetalCropRenderer,
         engine: FoundationPoseEngine,
-        progress: ((Float) -> Void)?
+        progress: ((Float) -> Void)?,
+        shouldCancel: (() -> Bool)?
     ) throws -> AlignmentResult? {
+        try checkCancellation(shouldCancel)
         if cadZones.count >= 2, let fullMesh = activeMesh {
             let directThreshold = CADZonePartitionConfig.default.directZoneRoutingDiameterMeters
             if fullMesh.diameter > directThreshold {
@@ -114,7 +126,8 @@ extension MeshLockAligner {
                     renderer: renderer,
                     engine: engine,
                     fullMesh: fullMesh,
-                    progress: progress
+                    progress: progress,
+                    shouldCancel: shouldCancel
                 )
             }
 
@@ -141,7 +154,8 @@ extension MeshLockAligner {
                 detector: detector,
                 renderer: renderer,
                 engine: engine,
-                progress: monotonicProgress.map { cb in { frac in cb(0.55 * frac) } }
+                progress: monotonicProgress.map { cb in { frac in cb(0.55 * frac) } },
+                shouldCancel: shouldCancel
             )
             if let fullResult, fullResult.grade == .trackerReady {
                 monotonicProgress?(1.0)
@@ -157,7 +171,8 @@ extension MeshLockAligner {
                 renderer: renderer,
                 engine: engine,
                 fullMesh: fullMesh,
-                progress: monotonicProgress.map { cb in { frac in cb(0.55 + 0.45 * frac) } }
+                progress: monotonicProgress.map { cb in { frac in cb(0.55 + 0.45 * frac) } },
+                shouldCancel: shouldCancel
             )
             monotonicProgress?(1.0)
 
@@ -202,7 +217,8 @@ extension MeshLockAligner {
             detector: detector,
             renderer: renderer,
             engine: engine,
-            progress: progress
+            progress: progress,
+            shouldCancel: shouldCancel
         )
     }
 
@@ -215,12 +231,15 @@ extension MeshLockAligner {
         renderer: MetalCropRenderer,
         engine: FoundationPoseEngine,
         runConsensusRescue: Bool,
-        progress: ((Float) -> Void)?
+        progress: ((Float) -> Void)?,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> SingleMeshPassAResult? {
+        try checkCancellation(shouldCancel)
         let detectStart = CFAbsoluteTimeGetCurrent()
         var detections: [DINOv2CadDetector.DetectionResult] = []
         let rotSteps = (effectiveSpeed == .precision) ? 4 : 1
         for step in 0..<rotSteps {
+            try checkCancellation(shouldCancel)
             if let d = try detector.detect(
                 gpuFrame: snapshot,
                 depthBuffer: frame.depthBuffer,
@@ -241,6 +260,7 @@ extension MeshLockAligner {
         if rotSteps == 1, let first = detections.first,
            first.shouldProbeOtherRotations(minimum: minPeak, objectDiameter: engine.mesh.diameter) {
             for step in 1..<4 {
+                try checkCancellation(shouldCancel)
                 if let d = try detector.detect(
                     gpuFrame: snapshot,
                     depthBuffer: frame.depthBuffer,
@@ -334,6 +354,7 @@ extension MeshLockAligner {
             ])
         }
 
+        try checkCancellation(shouldCancel)
         let bestReg = try engine.register(
             frame: maskedSnapshot,
             seedCentersCam: searchSeeds,
@@ -342,8 +363,10 @@ extension MeshLockAligner {
             priorRotations: searchPriors,
             fastPoseCulling: configuration.fastPoseCulling,
             optimizeFastFallback: configuration.optimizeFastFallback,
-            progress: progress
+            progress: progress,
+            shouldCancel: shouldCancel
         )
+        try checkCancellation(shouldCancel)
         let shortlistStop = bestReg.fastShortlistStop
         var bestQuality = LockQualityMetrics(
             scoreNetLogit: bestReg.bestScore,
@@ -361,12 +384,14 @@ extension MeshLockAligner {
         // Runs only when consensus is the sole failing Ready gate and all depth/edge/neural
         // bars already pass; probes use a stricter 8 mm / 6° local convergence tolerance.
         if runConsensusRescue {
+            try checkCancellation(shouldCancel)
             totalRegMs += try tryFastConsensusRescue(
                 frame: maskedSnapshot,
                 registration: bestReg,
                 quality: &bestQuality,
                 engine: engine,
-                tag: "Fast"
+                tag: "Fast",
+                shouldCancel: shouldCancel
             )
         }
 
@@ -390,8 +415,10 @@ extension MeshLockAligner {
         detector: DINOv2CadDetector,
         renderer: MetalCropRenderer,
         engine: FoundationPoseEngine,
-        progress: ((Float) -> Void)?
+        progress: ((Float) -> Void)?,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> AlignmentResult? {
+        try checkCancellation(shouldCancel)
         let canEscalate = (effectiveSpeed != .full && effectiveSpeed != .precision && configuration.escalateOnMarginalFit)
         guard let passA = try runSingleMeshPassA(
             frame: frame,
@@ -402,7 +429,8 @@ extension MeshLockAligner {
             renderer: renderer,
             engine: engine,
             runConsensusRescue: canEscalate,
-            progress: canEscalate ? { frac in progress?(0.55 * frac) } : progress
+            progress: canEscalate ? { frac in progress?(0.55 * frac) } : progress,
+            shouldCancel: shouldCancel
         ) else {
             return nil
         }
@@ -420,6 +448,7 @@ extension MeshLockAligner {
         var preEscalationGrade: LockConfidenceGrade?
 
         if canEscalate && bestQuality.evaluateGrade() != .trackerReady {
+            try checkCancellation(shouldCancel)
             didEscalate = true
             preEscalationGrade = bestQuality.evaluateGrade()
             logger?.log(.info, category: .register, "Fast pass -> \(bestQuality.evaluateGrade().rawValue), escalating to Full 3D sphere", metrics: [
@@ -440,7 +469,8 @@ extension MeshLockAligner {
                 speed: .full,
                 priorRotations: det.priorRotations,
                 escalatedFull: true,
-                progress: { frac in progress?(0.55 + 0.45 * frac) }
+                progress: { frac in progress?(0.55 + 0.45 * frac) },
+                shouldCancel: shouldCancel
             )
             var fullQuality = LockQualityMetrics(
                 scoreNetLogit: fullReg.bestScore,
@@ -458,12 +488,14 @@ extension MeshLockAligner {
             // agreeing finalists even though its pose and all physical/neural metrics are
             // Ready-quality. Apply the same bounded local-consensus verification used for
             // Fast before rejecting a sole-consensus Full result.
+            try checkCancellation(shouldCancel)
             totalRegMs += try tryFastConsensusRescue(
                 frame: maskedSnapshot,
                 registration: fullReg,
                 quality: &fullQuality,
                 engine: engine,
-                tag: "Full"
+                tag: "Full",
+                shouldCancel: shouldCancel
             )
             let allowFull = fullQuality.evaluateGrade() != .trackerReady
                 || Self.passesEscalatedHandoffConfidence(fullQuality)
@@ -526,8 +558,10 @@ extension MeshLockAligner {
         registration: RegistrationResult,
         quality: inout LockQualityMetrics,
         engine: FoundationPoseEngine,
-        tag: String
+        tag: String,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> Double {
+        try checkCancellation(shouldCancel)
         guard FoundationPoseEngine.shouldRunFastConsensusRescue(
             quality: quality,
             bestScore: registration.bestScore,
@@ -539,7 +573,10 @@ extension MeshLockAligner {
         )
         let initialAgreement = quality.agreeingHypotheses ?? 0
         let rescuedAgreement = try engine.probeLocalBasinConsensus(
-            frame: frame, winnerCentered: winnerCentered, initialAgreement: initialAgreement
+            frame: frame,
+            winnerCentered: winnerCentered,
+            initialAgreement: initialAgreement,
+            shouldCancel: shouldCancel
         )
         let probeMs = (CFAbsoluteTimeGetCurrent() - probeStart) * 1000.0
         let didRescue = rescuedAgreement >= 3
@@ -572,13 +609,23 @@ extension MeshLockAligner {
     public func trackOne(
         frame: RGBDInputFrame,
         seedCvCamFromCAD: simd_float4x4,
-        iterations: Int = 2
+        iterations: Int = 2,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> TrackingResult {
         pipelineLock.lock()
         defer { pipelineLock.unlock() }
+        try checkCancellation(shouldCancel)
         let (_, renderer, engine) = try requireFullPipeline()
         let res = try withRequiredSnapshot(frame: frame, renderer: renderer, includeDepth: true) { snapshot in
-            try engine.trackOne(frame: snapshot, seedCvCamFromCAD: seedCvCamFromCAD, iterations: iterations)
+            try checkCancellation(shouldCancel)
+            let result = try engine.trackOne(
+                frame: snapshot,
+                seedCvCamFromCAD: seedCvCamFromCAD,
+                iterations: iterations,
+                shouldCancel: shouldCancel
+            )
+            try checkCancellation(shouldCancel)
+            return result
         }
         logger?.log(.debug, category: .track, "trackOne refined", metrics: [
             "track_ms": res.elapsedMs,
@@ -595,18 +642,24 @@ extension MeshLockAligner {
         frame: RGBDInputFrame,
         seedCvCamFromCAD: simd_float4x4,
         refineIterations: Int = 1,
-        polishEdges: Bool = true
+        polishEdges: Bool = true,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> TrackingResult {
         pipelineLock.lock()
         defer { pipelineLock.unlock() }
+        try checkCancellation(shouldCancel)
         let (_, renderer, engine) = try requireFullPipeline()
         let res = try withRequiredSnapshot(frame: frame, renderer: renderer, includeDepth: true) { snapshot in
-            try engine.trackHybrid(
+            try checkCancellation(shouldCancel)
+            let result = try engine.trackHybrid(
                 frame: snapshot,
                 seedCvCamFromCAD: seedCvCamFromCAD,
                 refineIterations: refineIterations,
-                polishEdges: polishEdges
+                polishEdges: polishEdges,
+                shouldCancel: shouldCancel
             )
+            try checkCancellation(shouldCancel)
+            return result
         }
         logger?.log(.debug, category: .track, "trackHybrid refined", metrics: [
             "track_ms": res.elapsedMs,
@@ -621,20 +674,27 @@ extension MeshLockAligner {
     /// gates; uncertain candidates should use `align(frame:)` instead.
     public func recoverLocal(
         frame: RGBDInputFrame,
-        lastCvCamFromCAD: simd_float4x4
+        lastCvCamFromCAD: simd_float4x4,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> AlignmentResult? {
         pipelineLock.lock()
         defer { pipelineLock.unlock() }
+        try checkCancellation(shouldCancel)
         let start = CFAbsoluteTimeGetCurrent()
         let (_, renderer, engine) = try requireFullPipeline()
         return try withRequiredSnapshot(frame: frame, renderer: renderer, includeDepth: true) { snapshot in
+            try checkCancellation(shouldCancel)
             let centroid = quickDepthCentroid(
                 near: lastCvCamFromCAD, modelCenter: engine.mesh.modelCenter, frame: frame
             )
             do {
                 let registration = try engine.recoverLocal(
-                    frame: snapshot, lastCvCamFromCAD: lastCvCamFromCAD, lidarCentroid: centroid
+                    frame: snapshot,
+                    lastCvCamFromCAD: lastCvCamFromCAD,
+                    lidarCentroid: centroid,
+                    shouldCancel: shouldCancel
                 )
+                try checkCancellation(shouldCancel)
                 let components = registration.winnerComponents
                 let quality = LockQualityMetrics(
                     scoreNetLogit: registration.bestScore,
@@ -695,9 +755,11 @@ extension MeshLockAligner {
                     elapsedMs: elapsedMs
                 )
             } catch {
-                logger?.log(.error, category: .register, "recover_local failed", metrics: [
-                    "recover_local_ms": (CFAbsoluteTimeGetCurrent() - start) * 1000.0,
-                ])
+                if !(error is CancellationError) {
+                    logger?.log(.error, category: .register, "recover_local failed", metrics: [
+                        "recover_local_ms": (CFAbsoluteTimeGetCurrent() - start) * 1000.0,
+                    ])
+                }
                 throw error
             }
         }

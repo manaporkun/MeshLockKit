@@ -97,6 +97,8 @@ public enum UniversalMeshLoader {
     ) throws -> CADTrackingMesh {
         let ext = url.pathExtension.lowercased()
         let raw: RawGeometry
+        var explicitScaleFactor: Float?
+        var effectiveUpAxisMode = upAxisMode
         switch ext {
         case "ply":
             let plyMesh = try CADTrackingMesh(plyURL: url, device: device)
@@ -106,8 +108,21 @@ public enum UniversalMeshLoader {
                 colors: plyMesh.colors,
                 indices: plyMesh.indices
             )
-        case "usdz", "usd", "usda", "usdc", "obj", "stl":
-            raw = try parseWithModelIO(url: url)
+        case "usdz", "usd", "usda", "usdc":
+            var metadata = readUSDStageMetadata(from: url)
+            let parsed = try parseWithModelIO(url: url, inspectUpAxis: metadata.upAxis == nil)
+            raw = parsed.raw
+            if metadata.upAxis == nil, let assetUpAxis = parsed.assetUpAxis {
+                metadata.upAxis = assetUpAxis
+            }
+            if unitMode == .auto, let mpu = metadata.metersPerUnit, mpu.isFinite, mpu > 0 {
+                explicitScaleFactor = mpu
+            }
+            if effectiveUpAxisMode == .auto, let metaUp = metadata.upAxis {
+                effectiveUpAxisMode = metaUp
+            }
+        case "obj", "stl":
+            raw = try parseWithModelIO(url: url, inspectUpAxis: false).raw
         default:
             throw NSError(
                 domain: "UniversalMeshLoader",
@@ -116,11 +131,18 @@ public enum UniversalMeshLoader {
             )
         }
 
-        return try normalizeAndBuildMesh(
+        let normalized = try normalize(
             raw: raw,
             fileExtension: ext,
             unitMode: unitMode,
-            upAxisMode: upAxisMode,
+            upAxisMode: effectiveUpAxisMode,
+            explicitScaleFactor: explicitScaleFactor
+        )
+        return try CADTrackingMesh(
+            vertices: normalized.vertices,
+            normals: normalized.normals,
+            colors: normalized.colors,
+            indices: normalized.indices,
             device: device
         )
     }
@@ -133,6 +155,22 @@ public enum UniversalMeshLoader {
         fileExtension ext: String = "",
         unitMode: CADUnitMode,
         upAxisMode: CADUpAxisMode
+    ) throws -> RawGeometry {
+        try normalize(
+            raw: raw,
+            fileExtension: ext,
+            unitMode: unitMode,
+            upAxisMode: upAxisMode,
+            explicitScaleFactor: nil
+        )
+    }
+
+    private static func normalize(
+        raw: RawGeometry,
+        fileExtension ext: String,
+        unitMode: CADUnitMode,
+        upAxisMode: CADUpAxisMode,
+        explicitScaleFactor: Float?
     ) throws -> RawGeometry {
         guard !raw.vertices.isEmpty, raw.indices.count >= 3 else {
             throw NSError(domain: "UniversalMeshLoader", code: 2, userInfo: [NSLocalizedDescriptionKey: "Model contains no triangle geometry"])
@@ -160,7 +198,7 @@ public enum UniversalMeshLoader {
             throw NSError(domain: "UniversalMeshLoader", code: 4, userInfo: [NSLocalizedDescriptionKey: "Model has zero size"])
         }
 
-        let scale = unitMode.scaleFactor(rawMaxExtent: rawMax)
+        let scale = explicitScaleFactor ?? unitMode.scaleFactor(rawMaxExtent: rawMax)
         let shift = SIMD3<Float>((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, lo.z)
 
         var finalVerts = [SIMD3<Float>]()
@@ -265,10 +303,23 @@ public enum UniversalMeshLoader {
         }
     }
 
-    private static func parseWithModelIO(url: URL) throws -> RawGeometry {
+    private static func parseWithModelIO(
+        url: URL,
+        inspectUpAxis: Bool
+    ) throws -> (raw: RawGeometry, assetUpAxis: CADUpAxisMode?) {
         let asset = MDLAsset(url: url)
         guard asset.count > 0 else {
             throw NSError(domain: "UniversalMeshLoader", code: 5, userInfo: [NSLocalizedDescriptionKey: "ModelIO could not read geometry from \(url.lastPathComponent)"])
+        }
+
+        var assetUpAxis: CADUpAxisMode?
+        if inspectUpAxis {
+            let up = asset.upAxis
+            if abs(up.z) > 0.5 && abs(up.y) < 0.5 && abs(up.x) < 0.5 {
+                assetUpAxis = .zUp
+            } else if abs(up.y) > 0.5 && abs(up.z) < 0.5 && abs(up.x) < 0.5 {
+                assetUpAxis = .yUp
+            }
         }
 
         var outVerts: [SIMD3<Float>] = []
@@ -354,7 +405,10 @@ public enum UniversalMeshLoader {
             }
         }
 
-        return RawGeometry(vertices: outVerts, normals: outNormals, colors: outColors, indices: outIndices)
+        return (
+            RawGeometry(vertices: outVerts, normals: outNormals, colors: outColors, indices: outIndices),
+            assetUpAxis
+        )
     }
 
     private static func appendMDLMesh(

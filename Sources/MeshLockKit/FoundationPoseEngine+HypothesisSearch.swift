@@ -101,8 +101,10 @@ extension FoundationPoseEngine {
         optimizeFastFallback: Bool = true,
         applyEdgePolish: Bool = true,
         escalatedFull: Bool = false,
-        progress: ((Float) -> Void)? = nil
+        progress: ((Float) -> Void)? = nil,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> RegistrationResult {
+        if shouldCancel?() == true { throw CancellationError() }
         let t0 = CFAbsoluteTimeGetCurrent()
         let seeds = seedCentersCam.isEmpty ? [SIMD3<Float>(0, 0, 0.5)] : seedCentersCam
         let numSeeds = seeds.count
@@ -118,7 +120,8 @@ extension FoundationPoseEngine {
                 priors: Array(priorRotations.prefix(6)),
                 start: t0,
                 applyEdgePolish: applyEdgePolish,
-                progress: progress
+                progress: progress,
+                shouldCancel: shouldCancel
             )
         }
         let fastMode = speed != .full
@@ -130,17 +133,22 @@ extension FoundationPoseEngine {
         if sphere || speed == .upright, let seed = seedCentersCam.first,
            sphere || hasGravity,
            renderer.supportsTranslationSearch() {
+            if shouldCancel?() == true { throw CancellationError() }
             var ranked = try rankOrientationsScored(
-                frame: frame, seed: seed, gravity: gravityUpInCvCam, sphere: sphere, culling: culling
+                frame: frame, seed: seed, gravity: gravityUpInCvCam, sphere: sphere,
+                culling: culling, shouldCancel: shouldCancel
             )
             // Include the gravity-aligned ring without assuming the part is upright.
             if culling != .disabled, hasGravity {
+                if shouldCancel?() == true { throw CancellationError() }
                 ranked += try rankOrientationsScored(
-                    frame: frame, seed: seed, gravity: gravityUpInCvCam, sphere: false, culling: culling
+                    frame: frame, seed: seed, gravity: gravityUpInCvCam, sphere: false,
+                    culling: culling, shouldCancel: shouldCancel
                 )
                 ranked.sort { $0.rank > $1.rank }
             }
             evaluated += ranked.count
+            if shouldCancel?() == true { throw CancellationError() }
             let result: RegistrationResult?
             if sphere {
                 let shortlist = culling != .disabled ? Self.cullingShortlist(ranked) : nil
@@ -148,7 +156,7 @@ extension FoundationPoseEngine {
                 result = try registerAnyOrientation(
                     frame: frame, ranked: ranked, shortlist: shortlist, evaluated: evaluated, start: t0,
                     optimizeFallback: optimizeFastFallback, applyEdgePolish: applyEdgePolish,
-                    stop: &shortlistStop
+                    stop: &shortlistStop, shouldCancel: shouldCancel
                 )
             } else {
                 let uprightRanked = ranked.filter { $0.rank.isFinite }.map(\.pose)
@@ -156,7 +164,8 @@ extension FoundationPoseEngine {
                     frame: frame,
                     ranked: uprightRanked,
                     start: t0,
-                    applyEdgePolish: applyEdgePolish
+                    applyEdgePolish: applyEdgePolish,
+                    shouldCancel: shouldCancel
                 )
             }
             if let result {
@@ -164,6 +173,7 @@ extension FoundationPoseEngine {
                 return result
             }
         }
+        if shouldCancel?() == true { throw CancellationError() }
 
         let sched: (upright: Int, sphere: Int, inplane: Int, priorTwists: Int)
         if fastMode {
@@ -215,13 +225,16 @@ extension FoundationPoseEngine {
         if culling == .guided, poses.count > 32, renderer.supportsTranslationSearch() {
             var ranking: [(pose: simd_float4x4, rank: Float)] = []
             for (i, center) in seeds.prefix(2).enumerated() {
+                if shouldCancel?() == true { throw CancellationError() }
                 if i > 0 && simd_distance(center, seeds[0]) < 0.25 * mesh.radius { continue }
                 var views = try rankOrientationsScored(
-                    frame: frame, seed: center, gravity: gravityUpInCvCam, sphere: true, culling: .guided
+                    frame: frame, seed: center, gravity: gravityUpInCvCam, sphere: true,
+                    culling: .guided, shouldCancel: shouldCancel
                 )
                 if hasGravity {
                     views += try rankOrientationsScored(
-                        frame: frame, seed: center, gravity: gravityUpInCvCam, sphere: false, culling: .guided
+                        frame: frame, seed: center, gravity: gravityUpInCvCam, sphere: false,
+                        culling: .guided, shouldCancel: shouldCancel
                     )
                     views.sort { $0.rank > $1.rank }
                 }
@@ -235,6 +248,7 @@ extension FoundationPoseEngine {
                 ranking, original: poses, perSeed: rotationsPerSeed.count, meshRadius: mesh.radius
             )
         }
+        if shouldCancel?() == true { throw CancellationError() }
 
         // Stage 1: Coarse batched refine (1 iter Fast / 2 iters Full at B=16 on ANE) + full scoring
         // Virtual bench verified 16/16 strict <5mm/5° lock with s1=1 + s2=4 (~25% faster on ANE).
@@ -246,19 +260,25 @@ extension FoundationPoseEngine {
                 poses: poses,
                 iterations: coarseIters,
                 rerank: false,
-                progress: { frac in progress?(0.68 * frac) }
+                progress: { frac in progress?(0.68 * frac) },
+                shouldCancel: shouldCancel
             )
             poses = stage1.poses
             stage1Scores = stage1.scores
         } else {
-            poses = try refineBatchedB16(frame: frame, poses: poses, iterations: coarseIters) { frac in
-                progress?(0.42 * frac)
-            }
-            let (scores, _) = try scorePosesBatched(frame: frame, poses: poses) { frac in
-                progress?(0.42 + 0.26 * frac)
-            }
+            poses = try refineBatchedB16(
+                frame: frame, poses: poses, iterations: coarseIters,
+                progress: { frac in progress?(0.42 * frac) },
+                shouldCancel: shouldCancel
+            )
+            let (scores, _) = try scorePosesBatched(
+                frame: frame, poses: poses,
+                progress: { frac in progress?(0.42 + 0.26 * frac) },
+                shouldCancel: shouldCancel
+            )
             stage1Scores = scores
         }
+        if shouldCancel?() == true { throw CancellationError() }
 
         // Stage 2: Take Top-16 winners -> 4 precision refine iters + final score!
         let rankedIndices = stage1Scores.enumerated().sorted { $0.element > $1.element }.map { $0.offset }
@@ -266,16 +286,23 @@ extension FoundationPoseEngine {
         var topPoses = rankedIndices.prefix(topCount).map { poses[$0] }
 
         let polishIters = 4
-        topPoses = try refineBatchedB16(frame: frame, poses: topPoses, iterations: polishIters) { frac in
-            progress?(0.68 + 0.24 * frac)
-        }
-        let (finalScores, comps) = try scorePosesBatched(frame: frame, poses: topPoses, rerank: true) { frac in
-            progress?(0.92 + 0.06 * frac)
-        }
+        topPoses = try refineBatchedB16(
+            frame: frame, poses: topPoses, iterations: polishIters,
+            progress: { frac in progress?(0.68 + 0.24 * frac) },
+            shouldCancel: shouldCancel
+        )
+        let (finalScores, comps) = try scorePosesBatched(
+            frame: frame, poses: topPoses, rerank: true,
+            progress: { frac in progress?(0.92 + 0.06 * frac) },
+            shouldCancel: shouldCancel
+        )
+        if shouldCancel?() == true { throw CancellationError() }
 
         let finalists = try verifyHalfTurns(
-            frame: frame, poses: topPoses, scores: finalScores, components: comps, evaluated: &evaluated
+            frame: frame, poses: topPoses, scores: finalScores, components: comps, evaluated: &evaluated,
+            shouldCancel: shouldCancel
         )
+        if shouldCancel?() == true { throw CancellationError() }
         progress?(1.0)
         return registrationResult(
             frame: frame,
@@ -292,8 +319,10 @@ extension FoundationPoseEngine {
     /// additional RefineNet or ScoreNet passes on a competing orientation.
     private func verifyHalfTurns(
         frame: GPUFrameSnapshot, poses: [simd_float4x4], scores: [Float],
-        components: [RerankComponents], evaluated: inout Int
+        components: [RerankComponents], evaluated: inout Int,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> (poses: [simd_float4x4], scores: [Float], components: [RerankComponents], winner: Int) {
+        if shouldCancel?() == true { throw CancellationError() }
         let fused = Self.rerankFuse(logits: scores, comps: components)
         let winner = Self.winnerIndex(fused)
         let original = (poses, scores, components, winner)
@@ -320,13 +349,16 @@ extension FoundationPoseEngine {
             return (axis, score)
         }.sorted { $0.score > $1.score }
         for (axis, initial) in axes {
+            if shouldCancel?() == true { throw CancellationError() }
             var challenger = alternatives[axis]
             for _ in 0..<3 {
+                if shouldCancel?() == true { throw CancellationError() }
                 challenger = try refineSingleB1(frame: frame, poseCentered: challenger)
             }
             guard Self.agrees(challenger, with: alternatives[axis]) else { continue }
             // Repeat in reverse at the refined center to disambiguate a
             // better translation from an actual improvement in orientation.
+            if shouldCancel?() == true { throw CancellationError() }
             try renderer.renderAndPackBatch(
                 mesh: mesh, frame: frame,
                 posesCentered: [challenger, challenger * Self.localHalfTurns[axis]],
@@ -343,7 +375,9 @@ extension FoundationPoseEngine {
             else { return original }
             var trial = poses
             trial[slot] = challenger
-            let (logits, parts) = try scorePosesBatched(frame: frame, poses: trial, rerank: true)
+            let (logits, parts) = try scorePosesBatched(
+                frame: frame, poses: trial, rerank: true, shouldCancel: shouldCancel
+            )
             let c = parts[slot]
             guard Self.passesPrecisionNeuralGate(logits[slot]), logits[slot] >= logits[winner] + 0.10,
                   c.inlierFraction >= 0.60, c.validFraction >= 0.35,
@@ -361,8 +395,10 @@ extension FoundationPoseEngine {
         priors: [simd_float3x3],
         start: CFAbsoluteTime,
         applyEdgePolish: Bool = true,
-        progress: ((Float) -> Void)?
+        progress: ((Float) -> Void)?,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> RegistrationResult {
+        if shouldCancel?() == true { throw CancellationError() }
         var evaluated = 0
         let activeSeeds = Array(seeds.prefix(4))
         var perSeedGPU: [[(pose: simd_float4x4, rank: Float)]] = []
@@ -373,8 +409,10 @@ extension FoundationPoseEngine {
         if renderer.supportsTranslationSearch() {
             let perSeedCap = activeSeeds.count == 1 ? 64 : (activeSeeds.count == 2 ? 32 : 20)
             for seed in activeSeeds {
+                if shouldCancel?() == true { throw CancellationError() }
                 let ranked = try rankOrientationsScored(
-                    frame: frame, seed: seed, gravity: SIMD3(0, 0, 1), sphere: true
+                    frame: frame, seed: seed, gravity: SIMD3(0, 0, 1), sphere: true,
+                    shouldCancel: shouldCancel
                 )
                 evaluated += ranked.count
                 var picked: [(pose: simd_float4x4, rank: Float)] = []
@@ -467,6 +505,8 @@ extension FoundationPoseEngine {
             if stage1Poses.count >= targetPool { break }
         }
 
+        if shouldCancel?() == true { throw CancellationError() }
+
         // Stage 1: 2 coarse RefineNet iterations + ScoreNet with physics reranking
         let s1Scores: [Float]
         let s1Comps: [RerankComponents]
@@ -476,21 +516,27 @@ extension FoundationPoseEngine {
                 poses: stage1Poses,
                 iterations: 2,
                 rerank: true,
-                progress: { frac in progress?(0.06 + 0.60 * frac) }
+                progress: { frac in progress?(0.06 + 0.60 * frac) },
+                shouldCancel: shouldCancel
             )
             stage1Poses = stage1.poses
             s1Scores = stage1.scores
             s1Comps = stage1.components
         } else {
-            stage1Poses = try refineBatchedB16(frame: frame, poses: stage1Poses, iterations: 2) { frac in
-                progress?(0.06 + 0.42 * frac)
-            }
-            let scored = try scorePosesBatched(frame: frame, poses: stage1Poses, rerank: true) { frac in
-                progress?(0.48 + 0.18 * frac)
-            }
+            stage1Poses = try refineBatchedB16(
+                frame: frame, poses: stage1Poses, iterations: 2,
+                progress: { frac in progress?(0.06 + 0.42 * frac) },
+                shouldCancel: shouldCancel
+            )
+            let scored = try scorePosesBatched(
+                frame: frame, poses: stage1Poses, rerank: true,
+                progress: { frac in progress?(0.48 + 0.18 * frac) },
+                shouldCancel: shouldCancel
+            )
             s1Scores = scored.0
             s1Comps = scored.1
         }
+        if shouldCancel?() == true { throw CancellationError() }
         let s1Fused = Self.precisionFuse(logits: s1Scores, comps: s1Comps)
 
         // Stage 2: Select Top-32 finalists (mix of physics-fused + raw ScoreNet leaders) -> 4 refine iters
@@ -511,12 +557,18 @@ extension FoundationPoseEngine {
             if pickedSet.insert(idx).inserted { finalistIdx.append(idx) }
         }
         var topPoses = finalistIdx.map { stage1Poses[$0] }
-        topPoses = try refineBatchedB16(frame: frame, poses: topPoses, iterations: 4) { frac in
-            progress?(0.66 + 0.16 * frac)
-        }
-        let (s2Scores, s2Comps) = try scorePosesBatched(frame: frame, poses: topPoses, rerank: true) { frac in
-            progress?(0.82 + 0.05 * frac)
-        }
+        if shouldCancel?() == true { throw CancellationError() }
+        topPoses = try refineBatchedB16(
+            frame: frame, poses: topPoses, iterations: 4,
+            progress: { frac in progress?(0.66 + 0.16 * frac) },
+            shouldCancel: shouldCancel
+        )
+        let (s2Scores, s2Comps) = try scorePosesBatched(
+            frame: frame, poses: topPoses, rerank: true,
+            progress: { frac in progress?(0.82 + 0.05 * frac) },
+            shouldCancel: shouldCancel
+        )
+        if shouldCancel?() == true { throw CancellationError() }
         let s2Fused = Self.precisionFuse(logits: s2Scores, comps: s2Comps)
         let s2Order = s2Fused.indices.sorted { s2Fused[$0] > s2Fused[$1] }
 
@@ -556,12 +608,18 @@ extension FoundationPoseEngine {
             headToHead.append(topPoses[idx])
         }
 
-        let polished = try refineBatchedB16(frame: frame, poses: headToHead, iterations: 4) { frac in
-            progress?(0.87 + 0.09 * frac)
-        }
-        let (s3Scores, s3Comps) = try scorePosesBatched(frame: frame, poses: polished, rerank: true) { frac in
-            progress?(0.96 + 0.04 * frac)
-        }
+        if shouldCancel?() == true { throw CancellationError() }
+        let polished = try refineBatchedB16(
+            frame: frame, poses: headToHead, iterations: 4,
+            progress: { frac in progress?(0.87 + 0.09 * frac) },
+            shouldCancel: shouldCancel
+        )
+        let (s3Scores, s3Comps) = try scorePosesBatched(
+            frame: frame, poses: polished, rerank: true,
+            progress: { frac in progress?(0.96 + 0.04 * frac) },
+            shouldCancel: shouldCancel
+        )
+        if shouldCancel?() == true { throw CancellationError() }
         let s3Fused = Self.precisionFuse(logits: s3Scores, comps: s3Comps)
         let s3Best = Self.winnerIndex(s3Fused)
         let winner = polished[s3Best]
@@ -593,6 +651,7 @@ extension FoundationPoseEngine {
                 SIMD3(winner.columns.2.x, winner.columns.2.y, winner.columns.2.z)
             )
             for (k, (ax, dt)) in probeAxes.enumerated() {
+                if shouldCancel?() == true { throw CancellationError() }
                 if agreement >= 4 { break }
                 let ang: Float = (k % 2 == 0 ? 28 : -28) * Float.pi / 180
                 let rPert = rWin * simd_float3x3(simd_quatf(angle: ang, axis: ax))
@@ -603,7 +662,9 @@ extension FoundationPoseEngine {
                     winner.columns.3 + SIMD4<Float>(dt, 0)
                 ))
                 pert = try refineSingleB1(frame: frame, poseCentered: pert)
+                if shouldCancel?() == true { throw CancellationError() }
                 pert = try refineSingleB1(frame: frame, poseCentered: pert)
+                if shouldCancel?() == true { throw CancellationError() }
                 pert = try refineSingleB1(frame: frame, poseCentered: pert)
                 support.append(pert)
                 if Self.agrees(pert, with: winner) { agreement += 1 }

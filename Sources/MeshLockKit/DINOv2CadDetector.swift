@@ -122,11 +122,7 @@ final class DINOv2CadDetector: @unchecked Sendable {
         guard let model = try CoreMLModelLocator.loadModel(
             named: normalizedName, in: coreMLDirectory, configuration: cfg
         ) else {
-            throw NSError(
-                domain: "DINOv2CadDetector",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Missing \(normalizedName).mlmodelc or \(normalizedName).mlpackage. Pass MeshLockConfig.coreMLDirectory or stage it in the app bundle (export the CoreML bundles or pass MeshLockConfig.coreMLDirectory)."]
-            )
+            throw MeshLockError.coreMLModelMissing(normalizedName)
         }
         let modelDescription = model.modelDescription
         let creatorMeta = modelDescription.metadata[.creatorDefinedKey] as? [String: Any]

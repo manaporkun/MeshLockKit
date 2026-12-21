@@ -114,8 +114,10 @@ extension FoundationPoseEngine {
         frame: GPUFrameSnapshot,
         poses inputPoses: [simd_float4x4],
         iterations: Int,
-        progress: ((Float) -> Void)? = nil
+        progress: ((Float) -> Void)? = nil,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> [simd_float4x4] {
+        if shouldCancel?() == true { throw CancellationError() }
         var poses = inputPoses
         let n = poses.count
         guard n > 0 else { return poses }
@@ -126,6 +128,7 @@ extension FoundationPoseEngine {
         let canPrefetch = slots >= 2
 
         for _ in 0..<iterations {
+            if shouldCancel?() == true { throw CancellationError() }
             var idx = 0
             var batchCount = min(16, n)
             let firstPoses = paddedPoses(poses, start: 0, count: batchCount, batchSize: 16)
@@ -137,6 +140,7 @@ extension FoundationPoseEngine {
             try renderer.waitForPackBatch(handle)
 
             while true {
+                if shouldCancel?() == true { throw CancellationError() }
                 let slot = handle.slot
                 var next: (handle: MetalCropRenderer.PackedBatchHandle, idx: Int, count: Int)?
                 if canPrefetch && idx + batchCount < n {
@@ -151,6 +155,7 @@ extension FoundationPoseEngine {
                     next = (nextHandle, nextIdx, nextCount)
                 }
                 do {
+                    if shouldCancel?() == true { throw CancellationError() }
                     let provider = try MLDictionaryFeatureProvider(dictionary: [
                         "render_input": MLFeatureValue(multiArray: renderArraysB16[slot]),
                         "obs_input": MLFeatureValue(multiArray: obsArraysB16[slot]),
@@ -216,8 +221,10 @@ extension FoundationPoseEngine {
         poses: [simd_float4x4],
         rerank: Bool = false,
         skipImpossibleShortlist: Bool = false,
-        progress: ((Float) -> Void)? = nil
+        progress: ((Float) -> Void)? = nil,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> ([Float], [RerankComponents]) {
+        if shouldCancel?() == true { throw CancellationError() }
         var components: [RerankComponents] = []
         let n = poses.count
         guard n > 0 else { return ([], []) }
@@ -262,6 +269,7 @@ extension FoundationPoseEngine {
         try renderer.waitForPackBatch(handle)
 
         while true {
+            if shouldCancel?() == true { throw CancellationError() }
             let slot = handle.slot
             if rerank {
                 components += renderer.decodeRerankComponents(handle, mesh: mesh, frame: frame)
@@ -287,6 +295,7 @@ extension FoundationPoseEngine {
                 next = (nextHandle, nextIdx, nextCount)
             }
             do {
+                if shouldCancel?() == true { throw CancellationError() }
                 try Self.writeFeatures(
                     model: scoreFeatureModel, render: renderViews[slot], observation: obsViews[slot],
                     count: batchCount, to: featsPtr.advanced(by: idx * 512)
@@ -318,6 +327,7 @@ extension FoundationPoseEngine {
             }
         }
 
+        if shouldCancel?() == true { throw CancellationError() }
         let crossProvider = try MLDictionaryFeatureProvider(dictionary: [
             "feats": MLFeatureValue(multiArray: featsArray),
         ])
@@ -431,8 +441,10 @@ extension FoundationPoseEngine {
         poses inputPoses: [simd_float4x4],
         iterations: Int,
         rerank: Bool,
-        progress: ((Float) -> Void)?
+        progress: ((Float) -> Void)?,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> (poses: [simd_float4x4], scores: [Float], components: [RerankComponents]) {
+        if shouldCancel?() == true { throw CancellationError() }
         var poses = inputPoses
         let n = poses.count
         guard n > 0 else { return ([], [], []) }
@@ -456,9 +468,11 @@ extension FoundationPoseEngine {
 
         do {
             for (chunkIndex, range) in chunks.enumerated() {
+                if shouldCancel?() == true { throw CancellationError() }
                 let idx = range.offset
                 let batchCount = range.count
                 for _ in 0..<iterations {
+                    if shouldCancel?() == true { throw CancellationError() }
                     let batchPoses = paddedPoses(poses, start: idx, count: batchCount, batchSize: 16)
                     let handle = try renderer.startPackBatch(
                         mesh: mesh, frame: frame, posesCentered: batchPoses,
@@ -533,6 +547,7 @@ extension FoundationPoseEngine {
             throw error
         }
 
+        if shouldCancel?() == true { throw CancellationError() }
         let crossProvider = try MLDictionaryFeatureProvider(dictionary: [
             "feats": MLFeatureValue(multiArray: featsArray),
         ])

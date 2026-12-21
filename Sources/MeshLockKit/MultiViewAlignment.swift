@@ -60,6 +60,104 @@ public struct MultiViewAlignmentConfig: Sendable {
     }
 }
 
+/// Live parallax readiness for a rolling capture window. Used by host UIs to show
+/// baseline/orbit progress toward `MultiViewAlignmentConfig` thresholds and to enable
+/// multi-view verification once at least one supporting view qualifies.
+///
+/// Note: `isReady` requires actual camera translation baseline (`>= minBaselineMeters`)
+/// matching `alignMultiView(frames:config:)`, whereas `orbitProgress` is diagnostic
+/// (pure in-place rotation can show `orbitProgress == 1` while `isReady == false`).
+public struct MultiViewReadiness: Equatable, Sendable {
+    public let frameCount: Int
+    public let supportingViewsAvailable: Int
+    public let bestBaselineMeters: Float
+    public let bestOrbitDegrees: Float
+    public let baselineProgress: Float
+    public let orbitProgress: Float
+    public let isReady: Bool
+
+    public init(
+        frameCount: Int,
+        supportingViewsAvailable: Int,
+        bestBaselineMeters: Float,
+        bestOrbitDegrees: Float,
+        baselineProgress: Float,
+        orbitProgress: Float,
+        isReady: Bool
+    ) {
+        self.frameCount = frameCount
+        self.supportingViewsAvailable = supportingViewsAvailable
+        self.bestBaselineMeters = bestBaselineMeters
+        self.bestOrbitDegrees = bestOrbitDegrees
+        self.baselineProgress = baselineProgress
+        self.orbitProgress = orbitProgress
+        self.isReady = isReady
+    }
+}
+
+public extension MultiViewAlignmentConfig {
+    /// Compute live baseline/orbit progress for a rolling window of positioned frames
+    /// (`frames.last` is the live reference view). Matches the geometry used by
+    /// `alignMultiView(frames:config:)`.
+    func readiness(for frames: [PositionedRGBDFrame]) -> MultiViewReadiness {
+        guard let reference = frames.last else {
+            return MultiViewReadiness(
+                frameCount: 0,
+                supportingViewsAvailable: 0,
+                bestBaselineMeters: 0,
+                bestOrbitDegrees: 0,
+                baselineProgress: 0,
+                orbitProgress: 0,
+                isReady: false
+            )
+        }
+        let effectiveMinBaseline = max(minBaselineMeters, 0)
+        let effectiveMinOrbit = max(minOrbitDegrees, 0)
+        var bestBaseline: Float = 0
+        var bestOrbit: Float = 0
+        if frames.count >= 2 {
+            for index in 0..<(frames.count - 1) {
+                let other = frames[index]
+                let baseline = MultiViewGeometry.baselineMeters(
+                    reference.arkitWorldFromCam, other.arkitWorldFromCam
+                )
+                let orbit = MultiViewGeometry.orbitDegrees(
+                    reference.arkitWorldFromCam, other.arkitWorldFromCam
+                )
+                if baseline.isFinite { bestBaseline = max(bestBaseline, baseline) }
+                if orbit.isFinite { bestOrbit = max(bestOrbit, orbit) }
+            }
+        }
+        let supporting = MultiViewLogic.selectSupportingViewIndices(
+            frames: frames,
+            minBaselineMeters: effectiveMinBaseline,
+            minOrbitDegrees: effectiveMinOrbit,
+            maxViews: min(max(maxViews, 2), 4)
+        )
+        let baselineProgress: Float
+        if effectiveMinBaseline > 1e-4 {
+            baselineProgress = min(1, max(0, bestBaseline / effectiveMinBaseline))
+        } else {
+            baselineProgress = bestBaseline > 1e-4 ? 1 : 0
+        }
+        let orbitProgress: Float
+        if effectiveMinOrbit > 1e-4 {
+            orbitProgress = min(1, max(0, bestOrbit / effectiveMinOrbit))
+        } else {
+            orbitProgress = bestOrbit > 1e-4 ? 1 : 0
+        }
+        return MultiViewReadiness(
+            frameCount: frames.count,
+            supportingViewsAvailable: supporting.count,
+            bestBaselineMeters: bestBaseline,
+            bestOrbitDegrees: bestOrbit,
+            baselineProgress: baselineProgress,
+            orbitProgress: orbitProgress,
+            isReady: !supporting.isEmpty
+        )
+    }
+}
+
 /// Per-view evidence for the final selected pose. `viewIndex` is the index in the
 /// caller-supplied `frames` array (`frames.last` is the anchor/reference view).
 public struct MultiViewPerViewMetrics: Sendable {

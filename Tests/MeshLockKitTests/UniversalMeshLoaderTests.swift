@@ -786,4 +786,400 @@ final class UniversalMeshLoaderTests: XCTestCase {
             XCTAssertEqual(length, 1, accuracy: 1e-4)
         }
     }
+
+    // MARK: - USD / USDZ Stage Metadata Parsing
+
+    private func makeUSDAMesh(
+        headerMetadata: String,
+        size: SIMD3<Float>
+    ) -> String {
+        """
+        #usda 1.0
+        (
+            \(headerMetadata)
+        )
+
+        def Mesh "Tetra"
+        {
+            int[] faceVertexCounts = [3, 3, 3, 3]
+            int[] faceVertexIndices = [0, 2, 1, 0, 1, 3, 1, 2, 3, 0, 3, 2]
+            point3f[] points = [(0, 0, 0), (\(size.x), 0, 0), (0, \(size.y), 0), (0, 0, \(size.z))]
+        }
+        """
+    }
+
+    private func makeStoredZip(filename: String, payload: Data, comment: Data = Data()) -> Data {
+        let nameData = Data(filename.utf8)
+        var crc: UInt32 = 0xFFFFFFFF
+        for byte in payload {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                crc = (crc & 1) != 0 ? ((crc >> 1) ^ 0xEDB88320) : (crc >> 1)
+            }
+        }
+        crc = ~crc
+
+        func appendU16(_ d: inout Data, _ v: UInt16) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+        }
+        func appendU32(_ d: inout Data, _ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+        }
+
+        var zip = Data()
+        // Local file header
+        appendU32(&zip, 0x04034B50)
+        appendU16(&zip, 20) // version needed
+        appendU16(&zip, 0)  // flags
+        appendU16(&zip, 0)  // method: store
+        appendU16(&zip, 0)  // mod time
+        appendU16(&zip, 0)  // mod date
+        appendU32(&zip, crc)
+        appendU32(&zip, UInt32(payload.count))
+        appendU32(&zip, UInt32(payload.count))
+        appendU16(&zip, UInt16(nameData.count))
+        appendU16(&zip, 0)  // extra len
+        zip.append(nameData)
+        zip.append(payload)
+
+        let cdOffset = zip.count
+        // Central directory header
+        appendU32(&zip, 0x02014B50)
+        appendU16(&zip, 20)
+        appendU16(&zip, 20)
+        appendU16(&zip, 0)
+        appendU16(&zip, 0)
+        appendU16(&zip, 0)
+        appendU16(&zip, 0)
+        appendU32(&zip, crc)
+        appendU32(&zip, UInt32(payload.count))
+        appendU32(&zip, UInt32(payload.count))
+        appendU16(&zip, UInt16(nameData.count))
+        appendU16(&zip, 0)
+        appendU16(&zip, 0)
+        appendU16(&zip, 0)
+        appendU16(&zip, 0)
+        appendU32(&zip, 0)
+        appendU32(&zip, 0) // local header offset
+        zip.append(nameData)
+        let cdSize = zip.count - cdOffset
+
+        // End of central directory
+        appendU32(&zip, 0x06054B50)
+        appendU16(&zip, 0)
+        appendU16(&zip, 0)
+        appendU16(&zip, 1)
+        appendU16(&zip, 1)
+        appendU32(&zip, UInt32(cdSize))
+        appendU32(&zip, UInt32(cdOffset))
+        appendU16(&zip, UInt16(comment.count))
+        zip.append(comment)
+        return zip
+    }
+
+    func testUSDAMetersPerUnitCentimetersAndInchesUnderAuto() throws {
+        // 16 x 10 x 5 cm part (Y-up): rawMax = 16 > 4 would have shrunk by 0.001 without metadata.
+        let cmUSDA = makeUSDAMesh(
+            headerMetadata: """
+            defaultPrim = "Tetra"
+            metersPerUnit = 0.01
+            upAxis = "Y"
+            """,
+            size: SIMD3<Float>(16, 10, 5)
+        )
+        let cmURL = try writeTemp(Data(cmUSDA.utf8), ext: "usda")
+        defer { try? FileManager.default.removeItem(at: cmURL) }
+
+        let cmMesh = try UniversalMeshLoader.loadTrackingMesh(
+            from: cmURL, unitMode: .auto, upAxisMode: .auto, device: device
+        )
+        XCTAssertEqual(cmMesh.dimensionsMeters.x, 0.16, accuracy: 1e-4)
+        XCTAssertEqual(cmMesh.dimensionsMeters.z, 0.10, accuracy: 1e-4)
+        XCTAssertEqual(cmMesh.dimensionsMeters.y, 0.05, accuracy: 1e-4)
+
+        // 6 x 4 x 2 inch part (Z-up)
+        let inUSDA = makeUSDAMesh(
+            headerMetadata: """
+            defaultPrim = "Tetra"
+            metersPerUnit = 0.0254
+            upAxis = "Z"
+            """,
+            size: SIMD3<Float>(6, 4, 2)
+        )
+        let inURL = try writeTemp(Data(inUSDA.utf8), ext: "usda")
+        defer { try? FileManager.default.removeItem(at: inURL) }
+
+        let inMesh = try UniversalMeshLoader.loadTrackingMesh(
+            from: inURL, unitMode: .auto, upAxisMode: .auto, device: device
+        )
+        XCTAssertEqual(inMesh.dimensionsMeters.x, 6.0 * 0.0254, accuracy: 1e-4)
+        XCTAssertEqual(inMesh.dimensionsMeters.y, 4.0 * 0.0254, accuracy: 1e-4)
+        XCTAssertEqual(inMesh.dimensionsMeters.z, 2.0 * 0.0254, accuracy: 1e-4)
+    }
+
+    func testUSDAMetersPerUnitOnePreservesLargeMetricMeshAndExplicitModeOverrides() throws {
+        let usda = makeUSDAMesh(
+            headerMetadata: """
+            defaultPrim = "Tetra"
+            # metersPerUnit = 999
+            customLayerData = {
+                double metersPerUnit = 999
+                string upAxis = "Y"
+            }
+            metersPerUnit = 1.0
+            upAxis = "Z"
+            """,
+            size: SIMD3<Float>(6.0, 2.0, 1.0)
+        )
+        let url = try writeTemp(Data(usda.utf8), ext: "usda")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let autoMesh = try UniversalMeshLoader.loadTrackingMesh(
+            from: url, unitMode: .auto, upAxisMode: .auto, device: device
+        )
+        XCTAssertEqual(autoMesh.dimensionsMeters.x, 6.0, accuracy: 1e-4)
+        XCTAssertEqual(autoMesh.dimensionsMeters.y, 2.0, accuracy: 1e-4)
+        XCTAssertEqual(autoMesh.dimensionsMeters.z, 1.0, accuracy: 1e-4)
+
+        // Explicit unitMode and upAxisMode must override stage metadata.
+        let overrideMesh = try UniversalMeshLoader.loadTrackingMesh(
+            from: url, unitMode: .millimeters, upAxisMode: .yUp, device: device
+        )
+        XCTAssertEqual(overrideMesh.dimensionsMeters.x, 0.006, accuracy: 1e-5)
+        XCTAssertEqual(overrideMesh.dimensionsMeters.z, 0.002, accuracy: 1e-5)
+        XCTAssertEqual(overrideMesh.dimensionsMeters.y, 0.001, accuracy: 1e-5)
+    }
+
+    func testUSDZArchiveReadsEmbeddedUSDAMetadataUnderAuto() throws {
+        let usda = makeUSDAMesh(
+            headerMetadata: """
+            defaultPrim = "Tetra"
+            metersPerUnit = 0.01
+            upAxis = "Z"
+            """,
+            size: SIMD3<Float>(16, 8, 4)
+        )
+        let usdzData = makeStoredZip(filename: "part.usda", payload: Data(usda.utf8))
+        let url = try writeTemp(usdzData, ext: "usdz")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let metadata = UniversalMeshLoader.readUSDStageMetadata(from: url)
+        XCTAssertEqual(metadata.metersPerUnit ?? -1, 0.01, accuracy: 1e-6)
+        XCTAssertEqual(metadata.upAxis, .zUp)
+
+        let mesh = try UniversalMeshLoader.loadTrackingMesh(
+            from: url, unitMode: .auto, upAxisMode: .auto, device: device
+        )
+        XCTAssertEqual(mesh.dimensionsMeters.x, 0.16, accuracy: 1e-4)
+        XCTAssertEqual(mesh.dimensionsMeters.y, 0.08, accuracy: 1e-4)
+        XCTAssertEqual(mesh.dimensionsMeters.z, 0.04, accuracy: 1e-4)
+    }
+
+    private func wrapLiteralUSDLZ4(_ raw: [UInt8]) -> Data {
+        // nChunks = 0 (single raw LZ4 block with literal-only sequence)
+        var out = Data([0])
+        let len = raw.count
+        if len < 15 {
+            out.append(UInt8(len << 4))
+        } else {
+            out.append(0xF0)
+            var rem = len - 15
+            while rem >= 255 {
+                out.append(255)
+                rem -= 255
+            }
+            out.append(UInt8(rem))
+        }
+        out.append(contentsOf: raw)
+        return out
+    }
+
+    private func encodeCrateInts(_ values: [Int32]) -> Data {
+        // Encode all deltas as 4-byte Int32 (code = 3) with commonValue = 0.
+        let count = values.count
+        let codesBytes = (count + 3) / 4
+        var encoded = [UInt8](repeating: 0, count: 4 + codesBytes)
+        for i in 0..<count {
+            encoded[4 + (i >> 2)] |= UInt8(3 << ((i & 3) * 2))
+        }
+        var prev: Int32 = 0
+        for v in values {
+            let delta = v &- prev
+            prev = v
+            var le = delta.littleEndian
+            withUnsafeBytes(of: &le) { encoded.append(contentsOf: $0) }
+        }
+        let comp = wrapLiteralUSDLZ4(encoded)
+        var section = Data()
+        var compSize = UInt64(comp.count).littleEndian
+        withUnsafeBytes(of: &compSize) { section.append(contentsOf: $0) }
+        section.append(comp)
+        return section
+    }
+
+    private func makeSyntheticCrate(
+        metersPerUnit: Double,
+        inlineMetersPerUnit: Bool,
+        upAxisToken: String
+    ) -> Data {
+        func appendU64(_ d: inout Data, _ v: UInt64) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+        }
+
+        // Header (88 bytes): "PXR-USDC", version 0.8.0, tocOffset placeholder at 16..24
+        var file = Data("PXR-USDC".utf8)
+        file.append(contentsOf: [0, 8, 0, 0, 0, 0, 0, 0])
+        file.append(Data(count: 72))
+
+        // Out-of-line Double value for metersPerUnit at offset 88
+        let mpuOffset = UInt64(file.count)
+        var mpuBits = metersPerUnit.bitPattern.littleEndian
+        withUnsafeBytes(of: &mpuBits) { file.append(contentsOf: $0) }
+
+        // TOKENS: ["metersPerUnit", "upAxis", upAxisToken]
+        let tokensStart = file.count
+        var tokenBytes: [UInt8] = []
+        for tok in ["metersPerUnit", "upAxis", upAxisToken] {
+            tokenBytes.append(contentsOf: tok.utf8)
+            tokenBytes.append(0)
+        }
+        let tokensComp = wrapLiteralUSDLZ4(tokenBytes)
+        appendU64(&file, 3)
+        appendU64(&file, UInt64(tokenBytes.count))
+        appendU64(&file, UInt64(tokensComp.count))
+        file.append(tokensComp)
+        let tokensSize = file.count - tokensStart
+
+        // FIELDS: 2 fields -> (token 0, double metersPerUnit), (token 1, inlined token 2)
+        let fieldsStart = file.count
+        appendU64(&file, 2)
+        file.append(encodeCrateInts([0, 1]))
+        let mpuRep: UInt64
+        if inlineMetersPerUnit {
+            let fBits = UInt64(Float(metersPerUnit).bitPattern)
+            mpuRep = (UInt64(1) << 62) | (UInt64(9) << 48) | fBits
+        } else {
+            mpuRep = (UInt64(9) << 48) | mpuOffset
+        }
+        let upRep: UInt64 = (UInt64(1) << 62) | (UInt64(11) << 48) | 2
+        var repsBytes: [UInt8] = []
+        for rep in [mpuRep, upRep] {
+            var le = rep.littleEndian
+            withUnsafeBytes(of: &le) { repsBytes.append(contentsOf: $0) }
+        }
+        let repsComp = wrapLiteralUSDLZ4(repsBytes)
+        appendU64(&file, UInt64(repsComp.count))
+        file.append(repsComp)
+        let fieldsSize = file.count - fieldsStart
+
+        // FIELDSETS: [0, 1, -1]
+        let fieldSetsStart = file.count
+        appendU64(&file, 3)
+        file.append(encodeCrateInts([0, 1, -1]))
+        let fieldSetsSize = file.count - fieldSetsStart
+
+        // SPECS: 1 pseudo-root spec (pathIndex=0, fieldSetIndex=0, specType=7)
+        let specsStart = file.count
+        appendU64(&file, 1)
+        file.append(encodeCrateInts([0]))
+        file.append(encodeCrateInts([0]))
+        file.append(encodeCrateInts([7]))
+        let specsSize = file.count - specsStart
+
+        // TOC
+        let tocOffset = UInt64(file.count)
+        let sections: [(String, Int, Int)] = [
+            ("TOKENS", tokensStart, tokensSize),
+            ("FIELDS", fieldsStart, fieldsSize),
+            ("FIELDSETS", fieldSetsStart, fieldSetsSize),
+            ("SPECS", specsStart, specsSize),
+        ]
+        appendU64(&file, UInt64(sections.count))
+        for (name, start, size) in sections {
+            var nameBytes = Array(name.utf8)
+            while nameBytes.count < 16 { nameBytes.append(0) }
+            file.append(contentsOf: nameBytes.prefix(16))
+            appendU64(&file, UInt64(start))
+            appendU64(&file, UInt64(size))
+        }
+
+        var tocLE = tocOffset.littleEndian
+        file.replaceSubrange(16..<24, with: Data(bytes: &tocLE, count: 8))
+        return file
+    }
+
+    func testUSDCCrateBinaryMetadataParserReadsMetersPerUnitAndUpAxis() {
+        let inchZ = makeSyntheticCrate(metersPerUnit: 0.0254, inlineMetersPerUnit: false, upAxisToken: "Z")
+        let metaInchZ = UniversalMeshLoader.readUSDStageMetadata(data: inchZ)
+        XCTAssertEqual(metaInchZ.metersPerUnit ?? -1, 0.0254, accuracy: 1e-6)
+        XCTAssertEqual(metaInchZ.upAxis, .zUp)
+
+        let meterY = makeSyntheticCrate(metersPerUnit: 1.0, inlineMetersPerUnit: true, upAxisToken: "Y")
+        let metaMeterY = UniversalMeshLoader.readUSDStageMetadata(data: meterY)
+        XCTAssertEqual(metaMeterY.metersPerUnit ?? -1, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(metaMeterY.upAxis, .yUp)
+
+        // Also verify USDZ wrapping a binary USDC root layer.
+        let usdzCrate = makeStoredZip(filename: "assembly.usdc", payload: inchZ)
+        let metaUSDZ = UniversalMeshLoader.readUSDStageMetadata(data: usdzCrate)
+        XCTAssertEqual(metaUSDZ.metersPerUnit ?? -1, 0.0254, accuracy: 1e-6)
+        XCTAssertEqual(metaUSDZ.upAxis, .zUp)
+    }
+
+    func testRealAppleUSDCCrateFixtureAndHardeningGuards() throws {
+        // Real Crate 0.8.0 .usdc generated by Apple /usr/bin/usdcat:
+        // metersPerUnit = 0.01, upAxis = "Z", Tetra (16 x 8 x 4 cm -> 0.16 x 0.08 x 0.04 m).
+        let b64 = "UFhSLVVTREMACAAAAAAAAAwDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHsUrkfheoQ/AQAAAAAAAAACAAAAAwAAAAAAAAAMAAAADQAAAA4AAAAEAAAAAAAAAAMAAAADAAAAAwAAAAMAAAAMAAAAAAAAAAAAAAACAAAAAQAAAAAAAAABAAAAAwAAAAEAAAACAAAAAwAAAAAAAAADAAAAAgAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAACAQQAAAAAAAAAAAAAAAAAAAEEAAAAAAAAAAAAAAAAAAIBAFAAAAAAAAACzAAAAAAAAALEAAAAAAAAAAPSROy0pAGRlZmF1bHRQcmltAFRldHJhAG1ldGVyc1BlclVuaXQAdXBBeGlzAFoAcHJpbUNoaWxkcmVuAABzcGVjaWZpZXIAdHlwZU5hbWUATWVzaABwcm9wZXJ0aWVzAGZhY2VWZXJ0ZXhDb3VudHMAZmFjZVZlcnRleEluZGljZXMAcG9pbnRzAGN1c3RvbQBpbnRbXQB2YXJpYWJpbGl0eZ0AsABwb2ludDNmW10AAAAAAAAAAAAOAAAAAAAAABUAAAAAAAAAAPADAgAAABFEVQUBAQEE+ggBAPcJVgAAAAAAAAAAIAIAAQAwC0BYBwBBAAkABQgAMQtAYAgAESkGAFAAACpACgcAQQALQGwIAAQYADEBQBAQACELQAcAQQAsQIAJADMDgJgIABETCACgC0DQAAAAAAAYgBgAAAAAAAAAGwAAAAAAAAAA8AkBAAAAAQUFFFRVAPwF+Qj1CAL0CAX9BPIFAAAAAAAAAAUAAAAAAAAACQAAAAAAAAAAcAEAAAABAAALAAAAAAAAAACQ/////xUAB/vyCwAAAAAAAAAAkAAAAAARAf8B/gUAAAAAAAAACQAAAAAAAAAAcAEAAAABAAAKAAAAAAAAAACABQAAABEAAAQLAAAAAAAAAACQAAAAABUAB//7BgAAAAAAAABUT0tFTlMAAAAAAAAAAAAACAEAAAAAAADJAAAAAAAAAFNUUklOR1MAAAAAAAAAAADRAQAAAAAAAAgAAAAAAAAARklFTERTAAAAAAAAAAAAANkBAAAAAAAAgwAAAAAAAABGSUVMRFNFVFMAAAAAAAAAXAIAAAAAAAArAAAAAAAAAFBBVEhTAAAAAAAAAAAAAACHAgAAAAAAAEcAAAAAAAAAU1BFQ1MAAAAAAAAAAAAAAM4CAAAAAAAAPgAAAAAAAAA="
+        let usdcData = try XCTUnwrap(Data(base64Encoded: b64))
+
+        let meta = UniversalMeshLoader.readUSDStageMetadata(data: usdcData)
+        XCTAssertEqual(meta.metersPerUnit ?? -1, 0.01, accuracy: 1e-6)
+        XCTAssertEqual(meta.upAxis, .zUp)
+
+        let usdcURL = try writeTemp(usdcData, ext: "usdc")
+        defer { try? FileManager.default.removeItem(at: usdcURL) }
+        let mesh = try UniversalMeshLoader.loadTrackingMesh(
+            from: usdcURL, unitMode: .auto, upAxisMode: .auto, device: device
+        )
+        XCTAssertEqual(mesh.dimensionsMeters.x, 0.16, accuracy: 1e-4)
+        XCTAssertEqual(mesh.dimensionsMeters.y, 0.08, accuracy: 1e-4)
+        XCTAssertEqual(mesh.dimensionsMeters.z, 0.04, accuracy: 1e-4)
+
+        // EOCD fallback must skip a false 0x06054B50 signature inside the ZIP comment.
+        var fakeSigComment = Data([0x50, 0x4B, 0x05, 0x06])
+        fakeSigComment.append(Data(repeating: 0xAA, count: 24))
+        var ddZip = makeStoredZip(filename: "part.usdc", payload: usdcData, comment: fakeSigComment)
+        // Set bit 3 (data descriptor) in local header flags so fast path yields to EOCD fallback.
+        ddZip[6] |= 0x08
+        let ddMeta = UniversalMeshLoader.readUSDStageMetadata(data: ddZip)
+        XCTAssertEqual(ddMeta.metersPerUnit ?? -1, 0.01, accuracy: 1e-6)
+        XCTAssertEqual(ddMeta.upAxis, .zUp)
+
+        // Truncated LZ4 literal extension byte (255 at EOF) must fail cleanly instead of hanging/passing.
+        let truncatedLiteral: [UInt8] = [0x00, 0xF0, 0xFF]
+        truncatedLiteral.withUnsafeBytes { buf in
+            XCTAssertNil(UniversalMeshLoader.decompressUSDLZ4(
+                buf, offset: 0, compressedSize: buf.count, maxOutputSize: 1024
+            ))
+        }
+
+        // Multi-chunk LZ4 must not allow chunk 2 to back-reference bytes from chunk 1.
+        // Chunk 1: 4 literals "ABCD" (token 0x40 + 4 bytes = 5 bytes).
+        // Chunk 2: 0 literals + match offset=2 (reaching into chunk 1) + matchLen=4 (token 0x00, off=2).
+        let crossChunkRef: [UInt8] = [
+            0x02,                   // nChunks = 2
+            5, 0, 0, 0,             // chunk 1 len = 5
+            0x40, 0x41, 0x42, 0x43, 0x44,
+            3, 0, 0, 0,             // chunk 2 len = 3
+            0x00, 0x02, 0x00,
+        ]
+        crossChunkRef.withUnsafeBytes { buf in
+            XCTAssertNil(UniversalMeshLoader.decompressUSDLZ4(
+                buf, offset: 0, compressedSize: buf.count, maxOutputSize: 64
+            ))
+        }
+    }
 }

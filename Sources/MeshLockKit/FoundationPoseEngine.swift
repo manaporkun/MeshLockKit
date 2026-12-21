@@ -95,10 +95,8 @@ final class FoundationPoseEngine: @unchecked Sendable {
               let scoreCross = try CoreMLModelLocator.loadModel(
                   named: "FoundationPoseScoreCross", in: coreMLDirectory, configuration: aneConfig
               ) else {
-            throw NSError(
-                domain: "FoundationPoseEngine",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "CoreML models not found. Pass MeshLockConfig.coreMLDirectory or stage them in the app bundle (export the CoreML bundles or pass MeshLockConfig.coreMLDirectory)."]
+            throw MeshLockError.coreMLModelMissing(
+                "FoundationPoseRefine/FoundationPoseScoreFeature/FoundationPoseScoreCross"
             )
         }
         let refineB16: MLModel
@@ -210,11 +208,14 @@ final class FoundationPoseEngine: @unchecked Sendable {
     func trackOne(
         frame: GPUFrameSnapshot,
         seedCvCamFromCAD: simd_float4x4,
-        iterations: Int = 2
+        iterations: Int = 2,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> TrackingResult {
+        if shouldCancel?() == true { throw CancellationError() }
         let t0 = CFAbsoluteTimeGetCurrent()
         var pose = PoseMath.centeredPose(fromOriginal: seedCvCamFromCAD, modelCenter: mesh.modelCenter)
         for _ in 0..<max(1, iterations) {
+            if shouldCancel?() == true { throw CancellationError() }
             pose = try refineSingleB1(frame: frame, poseCentered: pose)
         }
         let original = PoseMath.originalCADPose(fromCentered: pose, modelCenter: mesh.modelCenter)
@@ -274,14 +275,20 @@ final class FoundationPoseEngine: @unchecked Sendable {
         frame: GPUFrameSnapshot,
         seedCvCamFromCAD: simd_float4x4,
         refineIterations: Int = 1,
-        polishEdges: Bool = true
+        polishEdges: Bool = true,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> TrackingResult {
+        if shouldCancel?() == true { throw CancellationError() }
         let t0 = CFAbsoluteTimeGetCurrent()
         let refined = try trackOne(
-            frame: frame, seedCvCamFromCAD: seedCvCamFromCAD, iterations: refineIterations
+            frame: frame,
+            seedCvCamFromCAD: seedCvCamFromCAD,
+            iterations: refineIterations,
+            shouldCancel: shouldCancel
         )
         var finalPose = refined.cvCamFromCAD
         if polishEdges {
+            if shouldCancel?() == true { throw CancellationError() }
             let baseCentered = PoseMath.centeredPose(
                 fromOriginal: refined.cvCamFromCAD, modelCenter: mesh.modelCenter
             )
@@ -322,15 +329,22 @@ final class FoundationPoseEngine: @unchecked Sendable {
     func recoverLocal(
         frame: GPUFrameSnapshot,
         lastCvCamFromCAD: simd_float4x4,
-        lidarCentroid: SIMD3<Float>?
+        lidarCentroid: SIMD3<Float>?,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> RegistrationResult {
+        if shouldCancel?() == true { throw CancellationError() }
         let start = CFAbsoluteTimeGetCurrent()
         let centered = PoseMath.centeredPose(fromOriginal: lastCvCamFromCAD, modelCenter: mesh.modelCenter)
         let hypotheses = Self.generateLocalRecoveryHypotheses(
             around: centered, lidarCentroid: lidarCentroid, meshRadius: mesh.radius
         )
-        let refined = try refineBatchedB16(frame: frame, poses: hypotheses, iterations: 1)
-        let (scores, components) = try scorePosesBatched(frame: frame, poses: refined, rerank: true)
+        let refined = try refineBatchedB16(
+            frame: frame, poses: hypotheses, iterations: 1, shouldCancel: shouldCancel
+        )
+        let (scores, components) = try scorePosesBatched(
+            frame: frame, poses: refined, rerank: true, shouldCancel: shouldCancel
+        )
+        if shouldCancel?() == true { throw CancellationError() }
         return registrationResult(
             frame: frame,
             finalists: refined,
@@ -649,18 +663,30 @@ final class FoundationPoseEngine: @unchecked Sendable {
     /// Score a batch of mesh-centered candidate poses on one view (B=16 rerank + ScoreNet).
     func scoreMultiViewPoses(
         frame: GPUFrameSnapshot,
-        posesCentered: [simd_float4x4]
+        posesCentered: [simd_float4x4],
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> (scores: [Float], components: [RerankComponents]) {
-        try scorePosesBatched(frame: frame, poses: posesCentered, rerank: true)
+        try scorePosesBatched(
+            frame: frame,
+            poses: posesCentered,
+            rerank: true,
+            shouldCancel: shouldCancel
+        )
     }
 
     /// Refine newly added multi-view verification candidates on the reference view.
     func refineMultiViewPoses(
         frame: GPUFrameSnapshot,
         posesCentered: [simd_float4x4],
-        iterations: Int
+        iterations: Int,
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> [simd_float4x4] {
         guard !posesCentered.isEmpty else { return [] }
-        return try refineBatchedB16(frame: frame, poses: posesCentered, iterations: iterations)
+        return try refineBatchedB16(
+            frame: frame,
+            poses: posesCentered,
+            iterations: iterations,
+            shouldCancel: shouldCancel
+        )
     }
 }
