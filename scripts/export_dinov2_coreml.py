@@ -1,9 +1,10 @@
 """Export Meta stock DINOv2-Small (Apache-2.0) to Apple Core ML FP16 (iOS 17+ MLProgram)
 with ANE-safe explicit 4D self-attention for 100% on-device localization.
 
-This standalone exporter downloads Meta's stock DINOv2-Small Reg4 backbone from
-``facebookresearch/dinov2`` via ``torch.hub`` and bakes ImageNet normalization into
-the graph.
+This standalone exporter downloads Meta's pinned DINOv2-Small backbone from
+``facebookresearch/dinov2`` at an immutable commit SHA, verifies SHA-256 digests
+and byte sizes for both the source archive and pretrained weights before loading,
+and bakes ImageNet normalization into the graph.
 
 Inputs:
   rgb: float32 [1, 3, H, W] in [0, 1] (ImageNet normalization baked inside model)
@@ -14,9 +15,15 @@ Outputs:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import math
 from pathlib import Path
+import shutil
+import stat
+import tempfile
 import time
+from urllib.request import urlretrieve
+import zipfile
 
 try:
     import torch
@@ -35,9 +42,146 @@ except ImportError:  # pragma: no cover - allows --help without the optional run
 
     F = None
 
+PINNED = {
+    "repository": "facebookresearch/dinov2",
+    "revision": "7764ea0f912e53c92e82eb78a2a1631e92725fc8",
+    "archive_url_template": "https://github.com/facebookresearch/dinov2/archive/{revision}.zip",
+    "archive": {
+        "sha256": "04276715cddb29d45d05bff3a6fc132224dc27749b279ac98ad2ce4620e20d48",
+        "size": 3001681,
+    },
+    "weights": {
+        "dinov2_vits14": {
+            "filename": "dinov2_vits14_pretrain.pth",
+            "url": "https://dl.fbaipublicfiles.com/dinov2/dinov2_vits14/dinov2_vits14_pretrain.pth",
+            "sha256": "b938bf1bc15cd2ec0feacfe3a1bb553fe8ea9ca46a7e1d8d00217f29aef60cd9",
+            "size": 88283115,
+        },
+        "dinov2_vits14_reg": {
+            "filename": "dinov2_vits14_reg4_pretrain.pth",
+            "url": "https://dl.fbaipublicfiles.com/dinov2/dinov2_vits14/dinov2_vits14_reg4_pretrain.pth",
+            "sha256": "f433177089a681826f849f194ece3bb48f4d63fb38d32fc837e3dc7a4e5641fb",
+            "size": 88291785,
+        },
+    },
+}
+
 DEFAULT_OUT_DIR = Path("CoreML")
 DEFAULT_OUT_NAME = "DINOv2Small.mlpackage"
 BACKBONE_CHOICES = ["dinov2_vits14", "dinov2_vits14_reg"]
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verified_digest(
+    path: Path,
+    expected_sha256: str,
+    expected_size: int,
+    label: str = "pinned DINOv2 artifact",
+) -> str:
+    digest = _sha256(path)
+    actual_size = path.stat().st_size
+    if digest != expected_sha256 or actual_size != expected_size:
+        raise ValueError(
+            f"{path}: does not match the {label} "
+            f"(expected sha256={expected_sha256} size={expected_size}, "
+            f"got sha256={digest} size={actual_size})"
+        )
+    return digest
+
+
+def _download_verified(
+    url: str,
+    destination: Path,
+    expected_sha256: str,
+    expected_size: int,
+    label: str,
+) -> str:
+    if destination.is_symlink():
+        raise ValueError(f"Refusing to overwrite a symlink: {destination}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as staging:
+        candidate = Path(staging) / destination.name
+        urlretrieve(url, candidate)
+        digest = verified_digest(candidate, expected_sha256, expected_size, label=label)
+        candidate.replace(destination)
+    return digest
+
+
+def _extract_verified_archive(archive_path: Path, extract_dir: Path) -> Path:
+    extract_root = extract_dir.resolve()
+    extract_root.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(archive_path) as zf:
+        for info in zf.infolist():
+            mode = info.external_attr >> 16
+            if stat.S_ISLNK(mode):
+                raise ValueError(f"Refusing to extract symlink entry from archive: {info.filename}")
+            target = (extract_root / info.filename).resolve()
+            if not target.is_relative_to(extract_root):
+                raise ValueError(f"Refusing to extract path traversal entry: {info.filename}")
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, target.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+    hubconf_matches = sorted(extract_root.glob("*/hubconf.py"))
+    if len(hubconf_matches) != 1:
+        raise ValueError(
+            f"Expected exactly one hubconf.py in extracted DINOv2 archive, found {len(hubconf_matches)}"
+        )
+    return hubconf_matches[0].parent
+
+
+def load_pinned_backbone(backbone_name: str):
+    if backbone_name not in PINNED["weights"]:
+        raise ValueError(f"Unsupported DINOv2 backbone: {backbone_name}")
+    if not _HAS_TORCH:
+        raise RuntimeError(
+            "PyTorch is required to export DINOv2. Install dependencies with: "
+            "pip install -r scripts/requirements.txt"
+        )
+    revision = PINNED["revision"]
+    archive_info = PINNED["archive"]
+    weight_info = PINNED["weights"][backbone_name]
+    archive_url = PINNED["archive_url_template"].format(revision=revision)
+
+    with tempfile.TemporaryDirectory(prefix="dinov2_pinned_") as staging:
+        staging_path = Path(staging)
+        archive_path = staging_path / f"dinov2-{revision}.zip"
+        weight_path = staging_path / weight_info["filename"]
+
+        archive_digest = _download_verified(
+            archive_url,
+            archive_path,
+            archive_info["sha256"],
+            archive_info["size"],
+            label=f"pinned DINOv2 source archive ({revision})",
+        )
+        weight_digest = _download_verified(
+            weight_info["url"],
+            weight_path,
+            weight_info["sha256"],
+            weight_info["size"],
+            label=f"pinned DINOv2 weights ({backbone_name})",
+        )
+        repo_dir = _extract_verified_archive(archive_path, staging_path / "src")
+        backbone = torch.hub.load(
+            str(repo_dir),
+            backbone_name,
+            source="local",
+            pretrained=False,
+        )
+        state_dict = torch.load(weight_path, map_location="cpu", weights_only=True)
+        backbone.load_state_dict(state_dict, strict=True)
+        backbone.eval()
+    return backbone, archive_digest, weight_digest
 
 
 class ANESafeViTAttention(nn.Module):
@@ -132,9 +276,11 @@ def export_dinov2(
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    print("Loading Meta DINOv2 backbone (Apache-2.0) via torch.hub...")
-    backbone = torch.hub.load("facebookresearch/dinov2", backbone_name, trust_repo=True)
-    backbone.eval()
+    print(
+        f"Loading pinned Meta DINOv2 backbone {backbone_name} "
+        f"(Apache-2.0, {PINNED['repository']}@{PINNED['revision'][:12]})..."
+    )
+    backbone, archive_digest, weight_digest = load_pinned_backbone(backbone_name)
 
     # 1. Verify PyTorch wrapper vs stock backbone before CoreML export.
     # Compute stock reference outputs BEFORE wrapping mutates backbone.blocks.attn.
@@ -171,6 +317,16 @@ def export_dinov2(
     mlmodel.short_description = (
         "DINOv2-Small Reg4 backbone with ImageNet normalization baked in; "
         "outputs L2-normalized patch_tokens and cls_token."
+    )
+    mlmodel.user_defined_metadata.update(
+        {
+            "source_repo": PINNED["repository"],
+            "source_revision": PINNED["revision"],
+            "source_archive_sha256": archive_digest,
+            "source_sha256": weight_digest,
+            "dinov2_backbone": backbone_name,
+            "dinov2_checkpoint": PINNED["weights"][backbone_name]["filename"],
+        }
     )
     out_path = out_dir / out_name
     if out_path.is_symlink():
