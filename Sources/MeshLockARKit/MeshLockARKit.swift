@@ -3,46 +3,10 @@ import Foundation
 import MeshLockKit
 import simd
 
-/// Cross-platform representation of non-normal ARKit camera tracking states.
-public enum MeshLockARKitTrackingIssue: String, Equatable, Sendable, CaseIterable {
-    case notAvailable
-    case initializing
-    case excessiveMotion
-    case insufficientFeatures
-    case relocalizing
-    case limited
-
-    /// Plain-language status message explaining why tracking is not ready.
-    public var recoveryMessage: String {
-        switch self {
-        case .notAvailable:
-            return "ARKit tracking is starting up. Hold the device steady and wait a moment."
-        case .initializing:
-            return "ARKit tracking is warming up. Move the device slowly to scan the area."
-        case .excessiveMotion:
-            return "ARKit tracking is limited by fast motion. Slow down and hold steady."
-        case .insufficientFeatures:
-            return "ARKit tracking needs more visual detail. Improve lighting or point at textured surfaces."
-        case .relocalizing:
-            return "ARKit is relocalizing after an interruption. Return to your previous view and hold steady."
-        case .limited:
-            return "ARKit tracking is currently limited. Move slowly and wait for tracking to stabilize."
-        }
-    }
-}
-
 /// Errors thrown by the optional ARKit bridge.
 public enum MeshLockARKitError: Error, LocalizedError, Equatable, Sendable {
     /// The captured `ARFrame` has no LiDAR `sceneDepth` buffer.
-    /// Kept for source compatibility; `makeMeshLockInputFrame` now throws the more specific
-    /// `.unsupportedLiDARHardware`, `.trackingNotReady`, or `.sceneDepthUnavailable` cases.
     case missingSceneDepth
-    /// This device does not support ARKit LiDAR `.sceneDepth` frame semantics.
-    case unsupportedLiDARHardware
-    /// ARKit camera tracking is not in the `.normal` state yet.
-    case trackingNotReady(MeshLockARKitTrackingIssue)
-    /// LiDAR hardware is supported and tracking is normal, but `sceneDepth` is not available yet.
-    case sceneDepthUnavailable
     /// Deep-copying `capturedImage` or `sceneDepth.depthMap` into an owned `CVPixelBuffer` failed.
     case bufferCopyFailed
 
@@ -50,12 +14,6 @@ public enum MeshLockARKitError: Error, LocalizedError, Equatable, Sendable {
         switch self {
         case .missingSceneDepth:
             return "ARKit sceneDepth is required (LiDAR-capable device). Enable it with configuration.frameSemantics.insert(.sceneDepth) on an ARWorldTrackingConfiguration whose supportsFrameSemantics(.sceneDepth) is true, or use ARWorldTrackingConfiguration.makeMeshLockConfiguration()."
-        case .unsupportedLiDARHardware:
-            return "LiDAR scene depth is not supported on this device. A LiDAR-capable iPhone or iPad is required."
-        case .trackingNotReady(let issue):
-            return issue.recoveryMessage
-        case .sceneDepthUnavailable:
-            return "LiDAR scene depth is still warming up or not enabled on the ARSession configuration. Wait a moment and ensure .sceneDepth is enabled."
         case .bufferCopyFailed:
             return "Failed to copy ARKit camera or depth pixel buffers into owned memory."
         }
@@ -181,8 +139,9 @@ public enum MeshLockARKitBridge {
         return destination
     }
 
-    /// Build an `RGBDInputFrame` from raw sensor buffers, deep-copying into owned
-    /// IOSurface-backed `CVPixelBuffer` instances by default (`copyBuffers: true`).
+    /// Build an `RGBDInputFrame` from raw sensor buffers, forwarding buffers zero-copy by default
+    /// (`copyBuffers: false`). Pass `copyBuffers: true` to deep-copy into owned IOSurface-backed
+    /// `CVPixelBuffer` instances so callers can detach from a live pixel buffer pool.
     public static func makeInputFrame(
         rgbBuffer: CVPixelBuffer,
         depthBuffer: CVPixelBuffer,
@@ -190,7 +149,7 @@ public enum MeshLockARKitBridge {
         arkitWorldFromCam: simd_float4x4,
         rotation90CW: UInt32,
         timestamp: TimeInterval,
-        copyBuffers: Bool = true
+        copyBuffers: Bool = false
     ) throws -> RGBDInputFrame {
         let resolvedRGB = copyBuffers ? try copyPixelBuffer(rgbBuffer) : rgbBuffer
         let resolvedDepth = copyBuffers ? try copyPixelBuffer(depthBuffer) : depthBuffer
@@ -208,32 +167,6 @@ public enum MeshLockARKitBridge {
 #if os(iOS) && canImport(ARKit) && canImport(UIKit)
 import ARKit
 import UIKit
-
-public extension ARCamera.TrackingState {
-    /// Maps non-normal ARKit tracking states to a cross-platform `MeshLockARKitTrackingIssue`.
-    /// Returns `nil` when tracking is `.normal`.
-    var meshLockTrackingIssue: MeshLockARKitTrackingIssue? {
-        switch self {
-        case .normal:
-            return nil
-        case .notAvailable:
-            return .notAvailable
-        case .limited(let reason):
-            switch reason {
-            case .initializing:
-                return .initializing
-            case .excessiveMotion:
-                return .excessiveMotion
-            case .insufficientFeatures:
-                return .insufficientFeatures
-            case .relocalizing:
-                return .relocalizing
-            @unknown default:
-                return .limited
-            }
-        }
-    }
-}
 
 public extension UIInterfaceOrientation {
     var meshLockDisplayOrientation: MeshLockDisplayOrientation {
@@ -253,22 +186,16 @@ public extension UIInterfaceOrientation {
 public extension ARFrame {
     /// Convert this ARKit frame into the native-sensor RGB-D input MeshLockKit expects.
     ///
-    /// By default (`copyBuffers: true`), `capturedImage` and `sceneDepth.depthMap` are
-    /// deep-copied into owned IOSurface-backed `CVPixelBuffer` instances so callers can
-    /// safely dispatch alignment off-thread without retaining ARKit's live buffer pool.
-    /// Pass `copyBuffers: false` only for synchronous consumers that finish before the next frame.
+    /// By default (`copyBuffers: false`), `capturedImage` and `sceneDepth.depthMap` are
+    /// forwarded zero-copy. Pass `copyBuffers: true` to deep-copy both buffers into owned
+    /// IOSurface-backed `CVPixelBuffer` instances when dispatching alignment off-thread
+    /// without retaining ARKit's live buffer pool.
     func makeMeshLockInputFrame(
         orientation: UIInterfaceOrientation = .portrait,
-        copyBuffers: Bool = true
+        copyBuffers: Bool = false
     ) throws -> RGBDInputFrame {
-        guard ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) else {
-            throw MeshLockARKitError.unsupportedLiDARHardware
-        }
-        if let trackingIssue = camera.trackingState.meshLockTrackingIssue {
-            throw MeshLockARKitError.trackingNotReady(trackingIssue)
-        }
         guard let depthMap = sceneDepth?.depthMap else {
-            throw MeshLockARKitError.sceneDepthUnavailable
+            throw MeshLockARKitError.missingSceneDepth
         }
         return try MeshLockARKitBridge.makeInputFrame(
             rgbBuffer: capturedImage,
@@ -284,7 +211,7 @@ public extension ARFrame {
     /// Wrap the RGB-D input together with the ARKit world pose for multi-view alignment.
     func makeMeshLockPositionedFrame(
         orientation: UIInterfaceOrientation = .portrait,
-        copyBuffers: Bool = true
+        copyBuffers: Bool = false
     ) throws -> PositionedRGBDFrame {
         PositionedRGBDFrame(
             frame: try makeMeshLockInputFrame(orientation: orientation, copyBuffers: copyBuffers),

@@ -107,31 +107,11 @@ final class MeshLockARKitTests: XCTestCase {
         XCTAssertFalse(description.isEmpty)
     }
 
-    func testTypedARKitErrorsHaveDistinctDescriptionsAndEquatable() throws {
-        var allErrors: [MeshLockARKitError] = [
-            .missingSceneDepth,
-            .unsupportedLiDARHardware,
-            .sceneDepthUnavailable,
-            .bufferCopyFailed,
-        ]
-        allErrors.append(contentsOf: MeshLockARKitTrackingIssue.allCases.map { .trackingNotReady($0) })
-
-        for error in allErrors {
-            let description = try XCTUnwrap(error.errorDescription)
-            XCTAssertFalse(description.isEmpty)
-        }
-
-        XCTAssertNotEqual(MeshLockARKitError.unsupportedLiDARHardware, .sceneDepthUnavailable)
-        XCTAssertNotEqual(MeshLockARKitError.unsupportedLiDARHardware, .missingSceneDepth)
-        XCTAssertNotEqual(MeshLockARKitError.sceneDepthUnavailable, .bufferCopyFailed)
-        XCTAssertNotEqual(
-            MeshLockARKitError.trackingNotReady(.initializing),
-            MeshLockARKitError.trackingNotReady(.excessiveMotion)
-        )
-        XCTAssertEqual(
-            MeshLockARKitError.trackingNotReady(.relocalizing),
-            MeshLockARKitError.trackingNotReady(.relocalizing)
-        )
+    func testBufferCopyFailedHasDescriptionAndEquatable() throws {
+        let description = try XCTUnwrap(MeshLockARKitError.bufferCopyFailed.errorDescription)
+        XCTAssertFalse(description.isEmpty)
+        XCTAssertNotEqual(MeshLockARKitError.missingSceneDepth, .bufferCopyFailed)
+        XCTAssertEqual(MeshLockARKitError.bufferCopyFailed, .bufferCopyFailed)
     }
 
     func testCopyPixelBuffer420fPreservesFormatDimensionsBytesAndIndependence() throws {
@@ -230,11 +210,28 @@ final class MeshLockARKitTests: XCTestCase {
         }
     }
 
-    func testMakeInputFrameCopyBuffersDefaultAndOptOut() throws {
+    func testMakeInputFrameZeroCopyDefaultAndOptInCopy() throws {
         let rgb = try makeYCbCr420fBuffer(width: 64, height: 48, ioSurfaceBacked: true)
         let depth = try makeDepthFloat32Buffer(width: 32, height: 24, ioSurfaceBacked: true)
         let intrinsics = simd_float3x3(rows: [SIMD3(500, 0, 32), SIMD3(0, 500, 24), SIMD3(0, 0, 1)])
         let pose = matrix_identity_float4x4
+
+        let zeroCopyFrame = try MeshLockARKitBridge.makeInputFrame(
+            rgbBuffer: rgb,
+            depthBuffer: depth,
+            intrinsics: intrinsics,
+            arkitWorldFromCam: pose,
+            rotation90CW: MeshLockDisplayOrientation.landscapeRight.rotation90CW,
+            timestamp: 13.0
+        )
+        XCTAssertEqual(ObjectIdentifier(zeroCopyFrame.rgbBuffer), ObjectIdentifier(rgb))
+        XCTAssertEqual(ObjectIdentifier(zeroCopyFrame.depthBuffer), ObjectIdentifier(depth))
+        XCTAssertEqual(zeroCopyFrame.rotation90CW, 0)
+        XCTAssertEqual(zeroCopyFrame.timestamp, 13.0)
+        XCTAssertEqual(
+            zeroCopyFrame.gravityUpInCvCam,
+            PoseMath.gravityUpInOpenCVCam(arkitWorldFromCam: pose)
+        )
 
         let copiedFrame = try MeshLockARKitBridge.makeInputFrame(
             rgbBuffer: rgb,
@@ -242,7 +239,8 @@ final class MeshLockARKitTests: XCTestCase {
             intrinsics: intrinsics,
             arkitWorldFromCam: pose,
             rotation90CW: MeshLockDisplayOrientation.portrait.rotation90CW,
-            timestamp: 12.5
+            timestamp: 12.5,
+            copyBuffers: true
         )
         XCTAssertNotEqual(ObjectIdentifier(copiedFrame.rgbBuffer), ObjectIdentifier(rgb))
         XCTAssertNotEqual(ObjectIdentifier(copiedFrame.depthBuffer), ObjectIdentifier(depth))
@@ -254,23 +252,9 @@ final class MeshLockARKitTests: XCTestCase {
             copiedFrame.gravityUpInCvCam,
             PoseMath.gravityUpInOpenCVCam(arkitWorldFromCam: pose)
         )
-
-        let zeroCopyFrame = try MeshLockARKitBridge.makeInputFrame(
-            rgbBuffer: rgb,
-            depthBuffer: depth,
-            intrinsics: intrinsics,
-            arkitWorldFromCam: pose,
-            rotation90CW: MeshLockDisplayOrientation.landscapeRight.rotation90CW,
-            timestamp: 13.0,
-            copyBuffers: false
-        )
-        XCTAssertEqual(ObjectIdentifier(zeroCopyFrame.rgbBuffer), ObjectIdentifier(rgb))
-        XCTAssertEqual(ObjectIdentifier(zeroCopyFrame.depthBuffer), ObjectIdentifier(depth))
-        XCTAssertEqual(zeroCopyFrame.rotation90CW, 0)
-        XCTAssertEqual(zeroCopyFrame.timestamp, 13.0)
     }
 
-    func testDefaultCopyReleasesSourceCVPixelBufferPoolImmediately() throws {
+    func testOptInCopyReleasesSourceCVPixelBufferPoolImmediately() throws {
         let pbAttrs: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
             kCVPixelBufferWidthKey: 64,
@@ -300,7 +284,8 @@ final class MeshLockARKitTests: XCTestCase {
                 intrinsics: matrix_identity_float3x3,
                 arkitWorldFromCam: matrix_identity_float4x4,
                 rotation90CW: 1,
-                timestamp: 1.0
+                timestamp: 1.0,
+                copyBuffers: true
             )
         }
 
