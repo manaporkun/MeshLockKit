@@ -4,34 +4,42 @@ import simd
 extension FoundationPoseEngine {
     private struct MultiViewPolishState {
         let viewSlot: Int
+        let bufferSlot: Int
         let view: MultiViewPolishView
         let tzBase: Float
         var referencePose: simd_float4x4
+        var crop: CropWindow
         var halfPixelNative: Float
-        var samples: [EdgeSample]
+        var sampleCount: Int
         var reextracted: Bool
     }
 
-    private func meanMultiViewEdgeScore(
+    private func meanMultiViewEdgeScores(
         states: [MultiViewPolishState],
-        pose0: simd_float4x4,
+        poses0: [simd_float4x4],
         sigmas: [Float]
-    ) throws -> Float {
-        var total: Float = 0
-        for (i, state) in states.enumerated() {
-            renderer.loadEdgeSamples(state.samples)
-            let poseV = state.view.relativeTransform * pose0
-            let score = try renderer.edgePolishScores(
+    ) throws -> [Float] {
+        guard !states.isEmpty, !poses0.isEmpty else { return [] }
+        let requests = states.enumerated().map { (i, state) in
+            EdgeScoreViewRequest(
+                slot: state.bufferSlot,
                 frame: state.view.frame,
                 basePoseCentered: state.referencePose,
-                posesCentered: [poseV],
-                sampleCount: state.samples.count,
+                posesCentered: poses0.map { state.view.relativeTransform * $0 },
+                sampleCount: state.sampleCount,
                 sigma: sigmas[i],
                 halfPixelNative: state.halfPixelNative
-            )[0].edgeScore
-            total += score
+            )
         }
-        return states.isEmpty ? 0 : total / Float(states.count)
+        let perViewScores = try renderer.edgePolishScoresBatch(requests: requests)
+        let viewCount = Float(states.count)
+        return (0..<poses0.count).map { candidateIdx in
+            var total: Float = 0
+            for viewIdx in 0..<states.count {
+                total += perViewScores[viewIdx][candidateIdx].edgeScore
+            }
+            return total / viewCount
+        }
     }
 
     /// Joint multi-view 6-DoF Tukey-IRLS RGB silhouette edge polish. Each coarse-to-fine LM
@@ -44,6 +52,9 @@ extension FoundationPoseEngine {
         views: [MultiViewPolishView],
         basePoseCentered: simd_float4x4
     ) throws -> MultiViewEdgePolishOutcome? {
+        let startDiag = renderer.edgePolishDiagnostics
+        defer { renderer.recordLastEdgePolishDiagnostics(since: startDiag) }
+
         guard let referenceView = views.first,
               SilhouetteEdgePolish.isPlausible(
                   score: referenceView.baseScore,
@@ -52,7 +63,16 @@ extension FoundationPoseEngine {
               ) else { return nil }
         let S = SilhouetteEdgePolish.renderSize
 
-        var states: [MultiViewPolishState] = []
+        struct CandidateViewSetup {
+            let viewSlot: Int
+            let bufferSlot: Int
+            let view: MultiViewPolishView
+            let basePoseV: simd_float4x4
+            let crop: CropWindow
+        }
+
+        var setups: [CandidateViewSetup] = []
+        setups.reserveCapacity(views.count)
         for (slot, view) in views.enumerated() {
             if slot > 0 && view.baseComponents.validFraction < 0.15 { continue }
             let basePoseV = view.relativeTransform * basePoseCentered
@@ -60,20 +80,45 @@ extension FoundationPoseEngine {
                 poseCentered: basePoseV, K: view.frame.K, meshDiameter: mesh.diameter,
                 cropRatio: SilhouetteEdgePolish.cropRatio, outSize: S
             )
-            let samples = try renderer.extractEdgeSamples(
-                mesh: mesh, frame: view.frame, poseCentered: basePoseV, crop: crop
+            setups.append(CandidateViewSetup(
+                viewSlot: slot,
+                bufferSlot: setups.count,
+                view: view,
+                basePoseV: basePoseV,
+                crop: crop
+            ))
+        }
+        guard !setups.isEmpty else { return nil }
+
+        let extractRequests = setups.map { setup in
+            EdgeSampleExtractionRequest(
+                slot: setup.bufferSlot,
+                frame: setup.view.frame,
+                poseCentered: setup.basePoseV,
+                crop: setup.crop
             )
-            guard samples.count >= 16 else {
-                if slot == 0 { return nil }
+        }
+        let sampleCounts = try renderer.extractEdgeSamplesBatch(
+            mesh: mesh, requests: extractRequests
+        )
+
+        var states: [MultiViewPolishState] = []
+        states.reserveCapacity(setups.count)
+        for (idx, setup) in setups.enumerated() {
+            let count = sampleCounts[idx]
+            guard count >= 16 else {
+                if setup.viewSlot == 0 { return nil }
                 continue
             }
             states.append(MultiViewPolishState(
-                viewSlot: slot,
-                view: view,
-                tzBase: max(basePoseV.columns.3.z, 0.05),
-                referencePose: basePoseV,
-                halfPixelNative: 0.5 * (crop.right - crop.left) / Float(S),
-                samples: samples,
+                viewSlot: setup.viewSlot,
+                bufferSlot: setup.bufferSlot,
+                view: setup.view,
+                tzBase: max(setup.basePoseV.columns.3.z, 0.05),
+                referencePose: setup.basePoseV,
+                crop: setup.crop,
+                halfPixelNative: 0.5 * (setup.crop.right - setup.crop.left) / Float(S),
+                sampleCount: count,
                 reextracted: false
             ))
         }
@@ -90,22 +135,21 @@ extension FoundationPoseEngine {
                 )
             }
             let sigmas = configs.map(\.sigma)
-            var currentScore = try meanMultiViewEdgeScore(
-                states: states, pose0: current0, sigmas: sigmas
-            )
+            var currentScore = try meanMultiViewEdgeScores(
+                states: states, poses0: [current0], sigmas: sigmas
+            )[0]
             var lambda = SilhouetteEdgePolish.initialLambda
 
             for _ in 0..<stage.maxIterations {
-                var transformedSystems: [EdgeNormalSystem] = []
-                for (i, state) in states.enumerated() {
-                    renderer.loadEdgeSamples(state.samples)
+                let irlsRequests = states.enumerated().map { (i, state) in
                     let poseV = state.view.relativeTransform * current0
                     let config = configs[i]
-                    let system = try renderer.edgeIrlsSystem(
+                    return EdgeIrlsViewRequest(
+                        slot: state.bufferSlot,
                         frame: state.view.frame,
                         poseCentered: poseV,
                         referencePose: state.referencePose,
-                        sampleCount: state.samples.count,
+                        sampleCount: state.sampleCount,
                         sigma: config.sigma,
                         halfPixelNative: state.halfPixelNative,
                         radiusPx: config.radiusPx,
@@ -114,10 +158,15 @@ extension FoundationPoseEngine {
                         residualScalePx: config.residualScalePx,
                         ambiguityGuardPx: config.ambiguityGuardPx
                     )
+                }
+                let systems = try renderer.edgeIrlsSystemsBatch(requests: irlsRequests)
+                var transformedSystems: [EdgeNormalSystem] = []
+                transformedSystems.reserveCapacity(states.count)
+                for (i, system) in systems.enumerated() {
                     if system.inlierCount >= SilhouetteEdgePolish.minInliers,
                        system.weightSum > 1e-6 {
                         transformedSystems.append(SilhouetteEdgePolish.transformNormalSystem(
-                            system, byRelativeRotation: state.view.relativeRotation
+                            system, byRelativeRotation: states[i].view.relativeRotation
                         ))
                     }
                 }
@@ -126,64 +175,35 @@ extension FoundationPoseEngine {
                 let rotationFraction = SilhouetteEdgePolish.rotationAngle(
                     basePoseCentered, current0
                 ) / SilhouetteEdgePolish.maxRotationRadians
-                var accepted = false
-                var trialLambda = lambda
-                for _ in 0..<SilhouetteEdgePolish.maxBacktracks {
-                    guard let step = SilhouetteEdgePolish.levMarStep(
-                        system: totalSystem, lambda: trialLambda,
-                        rotationFraction: rotationFraction
-                    ) else {
-                        trialLambda = min(
-                            trialLambda * SilhouetteEdgePolish.lambdaIncrease,
-                            SilhouetteEdgePolish.maxLambda
-                        )
-                        continue
-                    }
-                    var stepNorm = 0.0
-                    for value in step { stepNorm += value * value }
-                    stepNorm = sqrt(stepNorm)
-                    if stepNorm < SilhouetteEdgePolish.minScaledStepNorm { break }
-                    guard let candidate0 = SilhouetteEdgePolish.candidatePose(
-                        base: basePoseCentered, current: current0, scaledStep: step
-                    ) else {
-                        trialLambda = min(
-                            trialLambda * SilhouetteEdgePolish.lambdaIncrease,
-                            SilhouetteEdgePolish.maxLambda
-                        )
-                        continue
-                    }
-                    if SilhouetteEdgePolish.translationDistance(current0, candidate0) < 1e-7,
-                       SilhouetteEdgePolish.rotationAngle(current0, candidate0) < 1e-7 {
-                        trialLambda = min(
-                            trialLambda * SilhouetteEdgePolish.lambdaIncrease,
-                            SilhouetteEdgePolish.maxLambda
-                        )
-                        continue
-                    }
-                    let candidateScore = try meanMultiViewEdgeScore(
-                        states: states, pose0: candidate0, sigmas: sigmas
-                    )
-                    if candidateScore > currentScore + SilhouetteEdgePolish.minScoreImprovement {
-                        current0 = candidate0
-                        currentScore = candidateScore
-                        moved = true
-                        accepted = true
-                        lambda = max(
-                            trialLambda * SilhouetteEdgePolish.lambdaDecrease,
-                            SilhouetteEdgePolish.minLambda
-                        )
-                        break
-                    }
-                    trialLambda = min(
-                        trialLambda * SilhouetteEdgePolish.lambdaIncrease,
-                        SilhouetteEdgePolish.maxLambda
-                    )
-                    if trialLambda >= SilhouetteEdgePolish.maxLambda { break }
-                }
-                if !accepted { break }
+                let candidates = SilhouetteEdgePolish.backtrackCandidates(
+                    system: totalSystem,
+                    base: basePoseCentered,
+                    current: current0,
+                    lambda: lambda,
+                    rotationFraction: rotationFraction
+                )
+                guard !candidates.isEmpty else { break }
+                let candidateScores = try meanMultiViewEdgeScores(
+                    states: states,
+                    poses0: candidates.map(\.pose),
+                    sigmas: sigmas
+                )
+                guard let selected = SilhouetteEdgePolish.selectAcceptedCandidate(
+                    candidates: candidates,
+                    scores: candidateScores,
+                    currentScore: currentScore
+                ) else { break }
+                current0 = selected.pose
+                currentScore = selected.score
+                moved = true
+                lambda = selected.nextLambda
             }
 
             // Refresh each view's high-resolution contour once if rotation moved > 1.5°.
+            var reextractIndices: [Int] = []
+            var reextractPoses: [simd_float4x4] = []
+            var reextractCrops: [CropWindow] = []
+            var reextractRequests: [EdgeSampleExtractionRequest] = []
             for i in states.indices where !states[i].reextracted {
                 let poseV = states[i].view.relativeTransform * current0
                 if SilhouetteEdgePolish.rotationAngle(states[i].referencePose, poseV)
@@ -194,14 +214,49 @@ extension FoundationPoseEngine {
                         meshDiameter: mesh.diameter,
                         cropRatio: SilhouetteEdgePolish.cropRatio, outSize: S
                     )
-                    let newSamples = try renderer.extractEdgeSamples(
-                        mesh: mesh, frame: states[i].view.frame, poseCentered: poseV, crop: newCrop
-                    )
-                    if newSamples.count >= 16 {
-                        states[i].referencePose = poseV
-                        states[i].samples = newSamples
-                        states[i].halfPixelNative =
+                    reextractIndices.append(i)
+                    reextractPoses.append(poseV)
+                    reextractCrops.append(newCrop)
+                    reextractRequests.append(EdgeSampleExtractionRequest(
+                        slot: states[i].bufferSlot,
+                        frame: states[i].view.frame,
+                        poseCentered: poseV,
+                        crop: newCrop
+                    ))
+                }
+            }
+            if !reextractRequests.isEmpty {
+                let newCounts = try renderer.extractEdgeSamplesBatch(
+                    mesh: mesh, requests: reextractRequests
+                )
+                var fallbackIndices: [Int] = []
+                var fallbackRequests: [EdgeSampleExtractionRequest] = []
+                for reqIdx in 0..<reextractIndices.count {
+                    let stateIdx = reextractIndices[reqIdx]
+                    let newCount = newCounts[reqIdx]
+                    if newCount >= 16 {
+                        let newCrop = reextractCrops[reqIdx]
+                        states[stateIdx].referencePose = reextractPoses[reqIdx]
+                        states[stateIdx].crop = newCrop
+                        states[stateIdx].sampleCount = newCount
+                        states[stateIdx].halfPixelNative =
                             0.5 * (newCrop.right - newCrop.left) / Float(S)
+                    } else {
+                        fallbackIndices.append(stateIdx)
+                        fallbackRequests.append(EdgeSampleExtractionRequest(
+                            slot: states[stateIdx].bufferSlot,
+                            frame: states[stateIdx].view.frame,
+                            poseCentered: states[stateIdx].referencePose,
+                            crop: states[stateIdx].crop
+                        ))
+                    }
+                }
+                if !fallbackRequests.isEmpty {
+                    let restoredCounts = try renderer.extractEdgeSamplesBatch(
+                        mesh: mesh, requests: fallbackRequests
+                    )
+                    for (idx, stateIdx) in fallbackIndices.enumerated() {
+                        states[stateIdx].sampleCount = restoredCounts[idx]
                     }
                 }
             }
@@ -214,23 +269,26 @@ extension FoundationPoseEngine {
         guard movedFinal else { return nil }
 
         // Symmetric fine verification on each view's fixed sample set; mean across views.
-        var polishedMeanAccum: Float = 0
-        var baseMeanAccum: Float = 0
-        for state in states {
-            renderer.loadEdgeSamples(state.samples)
+        let verifyRequests = states.map { state in
             let verifySigma = SilhouetteEdgePolish.verifySigma(
                 K: state.view.frame.K, tz: state.tzBase
             )
             let baseV = state.view.relativeTransform * basePoseCentered
             let currentV = state.view.relativeTransform * current0
-            let verify = try renderer.edgePolishScores(
+            return EdgeScoreViewRequest(
+                slot: state.bufferSlot,
                 frame: state.view.frame,
                 basePoseCentered: state.referencePose,
                 posesCentered: [baseV, currentV],
-                sampleCount: state.samples.count,
+                sampleCount: state.sampleCount,
                 sigma: verifySigma,
                 halfPixelNative: state.halfPixelNative
             )
+        }
+        let verifyResults = try renderer.edgePolishScoresBatch(requests: verifyRequests)
+        var polishedMeanAccum: Float = 0
+        var baseMeanAccum: Float = 0
+        for verify in verifyResults {
             baseMeanAccum += verify[0].edgeScore
             polishedMeanAccum += verify[1].edgeScore
         }

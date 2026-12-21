@@ -551,4 +551,417 @@ final class SilhouetteEdgePolishTests: XCTestCase {
             SilhouetteEdgePolish.maxRotationRadians + 1e-4
         )
     }
+
+    // MARK: - Batched LM backtrack & multi-view single-command-buffer regression tests
+
+    private func makeSyntheticBoxFixture(
+        device: MTLDevice,
+        truthPose: simd_float4x4,
+        obsSize: Int = 512,
+        focal: Float = 700
+    ) throws -> (mesh: CADTrackingMesh, frame: GPUFrameSnapshot, cleanup: () -> Void) {
+        let hx: Float = 0.05, hy: Float = 0.03, hz: Float = 0.04
+        let corners: [SIMD3<Float>] = [
+            SIMD3(-hx, -hy, -hz), SIMD3(hx, -hy, -hz), SIMD3(hx, hy, -hz), SIMD3(-hx, hy, -hz),
+            SIMD3(-hx, -hy, hz), SIMD3(hx, -hy, hz), SIMD3(hx, hy, hz), SIMD3(-hx, hy, hz),
+        ]
+        let triIndices: [(Int, Int, Int)] = [
+            (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
+            (0, 1, 5), (0, 5, 4), (2, 3, 7), (2, 7, 6),
+            (1, 2, 6), (1, 6, 5), (0, 4, 7), (0, 7, 3),
+        ]
+        var ply = """
+        ply
+        format ascii 1.0
+        element vertex 8
+        property float x
+        property float y
+        property float z
+        property float nx
+        property float ny
+        property float nz
+        element face 12
+        property list uchar int vertex_indices
+        end_header
+        """
+        ply += "\n"
+        for p in corners { ply += "\(p.x) \(p.y) \(p.z) 0 0 1\n" }
+        for (a, b, c) in triIndices { ply += "3 \(a) \(b) \(c)\n" }
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("edge-polish-batch-\(UUID().uuidString).ply")
+        try ply.write(to: tmp, atomically: true, encoding: .utf8)
+        let mesh = try CADTrackingMesh(plyURL: tmp, device: device)
+
+        let frame = try makeSyntheticBoxFrame(
+            device: device, corners: corners, triIndices: triIndices,
+            truthPose: truthPose, obsSize: obsSize, focal: focal
+        )
+        return (mesh, frame, { try? FileManager.default.removeItem(at: tmp) })
+    }
+
+    private func makeSyntheticBoxFrame(
+        device: MTLDevice,
+        corners: [SIMD3<Float>],
+        triIndices: [(Int, Int, Int)],
+        truthPose: simd_float4x4,
+        obsSize: Int = 512,
+        focal: Float = 700
+    ) throws -> GPUFrameSnapshot {
+        let half = Float(obsSize) * 0.5
+        let k = simd_float3x3(rows: [
+            SIMD3<Float>(focal, 0, half),
+            SIMD3<Float>(0, focal, half),
+            SIMD3<Float>(0, 0, 1),
+        ])
+        let R = SilhouetteEdgePolish.rotationMatrix(truthPose)
+        let t = SilhouetteEdgePolish.translation(truthPose)
+        let projected = corners.map { p -> SIMD3<Float> in
+            let cam = R * p + t
+            return SIMD3<Float>(
+                k[0][0] * cam.x / cam.z + k[2][0],
+                k[1][1] * cam.y / cam.z + k[2][1],
+                cam.z
+            )
+        }
+        var yData = [UInt8](repeating: 0, count: obsSize * obsSize)
+        for (a, b, c) in triIndices {
+            let p0 = projected[a], p1 = projected[b], p2 = projected[c]
+            let minX = max(0, Int(floor(min(p0.x, p1.x, p2.x))))
+            let maxX = min(obsSize - 1, Int(ceil(max(p0.x, p1.x, p2.x))))
+            let minY = max(0, Int(floor(min(p0.y, p1.y, p2.y))))
+            let maxY = min(obsSize - 1, Int(ceil(max(p0.y, p1.y, p2.y))))
+            let denom = (p1.y - p2.y) * (p0.x - p2.x) + (p2.x - p1.x) * (p0.y - p2.y)
+            if abs(denom) < 1e-6 { continue }
+            for y in minY...maxY {
+                for x in minX...maxX {
+                    let px = Float(x) + 0.5, py = Float(y) + 0.5
+                    let w0 = ((p1.y - p2.y) * (px - p2.x) + (p2.x - p1.x) * (py - p2.y)) / denom
+                    let w1 = ((p2.y - p0.y) * (px - p2.x) + (p0.x - p2.x) * (py - p2.y)) / denom
+                    let w2 = 1 - w0 - w1
+                    if w0 >= 0 && w1 >= 0 && w2 >= 0 {
+                        yData[y * obsSize + x] = 255
+                    }
+                }
+            }
+        }
+        let yDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r8Unorm, width: obsSize, height: obsSize, mipmapped: false
+        )
+        yDesc.usage = [.shaderRead]
+        let yTex = try XCTUnwrap(device.makeTexture(descriptor: yDesc))
+        yTex.replace(
+            region: MTLRegionMake2D(0, 0, obsSize, obsSize), mipmapLevel: 0,
+            withBytes: yData, bytesPerRow: obsSize
+        )
+
+        let uvW = obsSize / 2, uvH = obsSize / 2
+        let uvDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rg8Unorm, width: uvW, height: uvH, mipmapped: false
+        )
+        uvDesc.usage = [.shaderRead]
+        let uvTex = try XCTUnwrap(device.makeTexture(descriptor: uvDesc))
+        var uvData = [UInt8](repeating: 128, count: uvW * uvH * 2)
+        uvTex.replace(
+            region: MTLRegionMake2D(0, 0, uvW, uvH), mipmapLevel: 0,
+            withBytes: &uvData, bytesPerRow: uvW * 2
+        )
+
+        let depthW = 256, depthH = 192
+        let dDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r32Float, width: depthW, height: depthH, mipmapped: false
+        )
+        dDesc.usage = [.shaderRead]
+        let dTex = try XCTUnwrap(device.makeTexture(descriptor: dDesc))
+        var depthData = [Float](repeating: truthPose.columns.3.z, count: depthW * depthH)
+        dTex.replace(
+            region: MTLRegionMake2D(0, 0, depthW, depthH), mipmapLevel: 0,
+            withBytes: &depthData, bytesPerRow: depthW * MemoryLayout<Float>.stride
+        )
+
+        return GPUFrameSnapshot(
+            yTex: yTex, cbcrTex: uvTex, depthTex: dTex,
+            obsWidth: obsSize, obsHeight: obsSize, depthWidth: depthW, depthHeight: depthH,
+            K: k, arkitWorldFromCam: matrix_identity_float4x4, timestamp: 0
+        )
+    }
+
+    func testBatchedLMBacktrackMatchesSequentialOrderingAndLambdaUpdate() throws {
+        // Build a well-conditioned SPD normal system producing 3 distinct valid backtrack candidates.
+        var h = [Double](repeating: 0, count: 36)
+        for i in 0..<6 { h[i * 6 + i] = Double(10 + i * 3) }
+        h[0 * 6 + 1] = 1.5; h[1 * 6 + 0] = 1.5
+        h[3 * 6 + 4] = -0.8; h[4 * 6 + 3] = -0.8
+        let b = [1.8, -1.2, 0.5, 0.9, -0.7, 1.1]
+        let system = EdgeNormalSystem(
+            h: h, b: b, weightSum: 40, inlierCount: 64, matchedCount: 64, weightedResidual: 12
+        )
+        let base = pose(tz: 0.5)
+        let current = SilhouetteEdgePolish.applyingDelta(
+            to: base, translationDelta: SIMD3(0.001, -0.0005, 0), rotationDelta: SIMD3(0, 0, 0.005)
+        )
+        let startLambda = 1e-2
+        let rotFraction = SilhouetteEdgePolish.rotationAngle(base, current)
+            / SilhouetteEdgePolish.maxRotationRadians
+
+        let candidates = SilhouetteEdgePolish.backtrackCandidates(
+            system: system, base: base, current: current,
+            lambda: startLambda, rotationFraction: rotFraction
+        )
+        XCTAssertEqual(candidates.count, SilhouetteEdgePolish.maxBacktracks)
+
+        // Reference sequential evaluator that returns the exact same (pose, score, lambda).
+        func sequentialEvaluate(
+            currentScore: Float,
+            scoreLookup: (Int) -> Float
+        ) -> (pose: simd_float4x4, score: Float, nextLambda: Double)? {
+            var trialLambda = startLambda
+            var validIdx = 0
+            for _ in 0..<SilhouetteEdgePolish.maxBacktracks {
+                guard let step = SilhouetteEdgePolish.levMarStep(
+                    system: system, lambda: trialLambda, rotationFraction: rotFraction
+                ) else {
+                    trialLambda = min(trialLambda * SilhouetteEdgePolish.lambdaIncrease, SilhouetteEdgePolish.maxLambda)
+                    continue
+                }
+                var norm = 0.0
+                for v in step { norm += v * v }
+                if sqrt(norm) < SilhouetteEdgePolish.minScaledStepNorm { break }
+                guard let candidate = SilhouetteEdgePolish.candidatePose(
+                    base: base, current: current, scaledStep: step
+                ) else {
+                    trialLambda = min(trialLambda * SilhouetteEdgePolish.lambdaIncrease, SilhouetteEdgePolish.maxLambda)
+                    continue
+                }
+                if SilhouetteEdgePolish.translationDistance(current, candidate) < 1e-7,
+                   SilhouetteEdgePolish.rotationAngle(current, candidate) < 1e-7 {
+                    trialLambda = min(trialLambda * SilhouetteEdgePolish.lambdaIncrease, SilhouetteEdgePolish.maxLambda)
+                    continue
+                }
+                let score = scoreLookup(validIdx)
+                validIdx += 1
+                if score > currentScore + SilhouetteEdgePolish.minScoreImprovement {
+                    let nextLambda = max(trialLambda * SilhouetteEdgePolish.lambdaDecrease, SilhouetteEdgePolish.minLambda)
+                    return (candidate, score, nextLambda)
+                }
+                trialLambda = min(trialLambda * SilhouetteEdgePolish.lambdaIncrease, SilhouetteEdgePolish.maxLambda)
+                if trialLambda >= SilhouetteEdgePolish.maxLambda { break }
+            }
+            return nil
+        }
+
+        // Check every acceptance position: 1st, 2nd, 3rd candidate, and all rejected.
+        let scoreVectors: [[Float]] = [
+            [0.55, 0.70, 0.80], // 1st beats 0.50 -> must pick index 0 (not higher index 2!)
+            [0.49, 0.52, 0.90], // 2nd beats 0.50 -> must pick index 1
+            [0.45, 0.50, 0.51], // 3rd beats 0.50 -> must pick index 2
+            [0.45, 0.49, 0.50], // none beats 0.50 + 1e-6 -> nil
+        ]
+        for scores in scoreVectors {
+            let batched = SilhouetteEdgePolish.selectAcceptedCandidate(
+                candidates: candidates, scores: scores, currentScore: 0.50
+            )
+            let sequential = sequentialEvaluate(currentScore: 0.50) { scores[$0] }
+            if let sequential {
+                let batched = try XCTUnwrap(batched)
+                XCTAssertEqual(batched.score, sequential.score, accuracy: 0)
+                XCTAssertEqual(batched.nextLambda, sequential.nextLambda, accuracy: 0)
+                for c in 0..<4 {
+                    for r in 0..<4 {
+                        XCTAssertEqual(batched.pose[c][r], sequential.pose[c][r], accuracy: 0)
+                    }
+                }
+            } else {
+                XCTAssertNil(batched)
+            }
+        }
+
+        // Tiny RHS triggers minScaledStepNorm early stop with 0 candidates.
+        let tinySystem = EdgeNormalSystem(
+            h: h, b: [1e-6, 0, 0, 0, 0, 0], weightSum: 40, inlierCount: 64,
+            matchedCount: 64, weightedResidual: 0.01
+        )
+        let tinyCandidates = SilhouetteEdgePolish.backtrackCandidates(
+            system: tinySystem, base: base, current: current,
+            lambda: startLambda, rotationFraction: rotFraction
+        )
+        XCTAssertTrue(tinyCandidates.isEmpty)
+    }
+
+    func testSingleViewPolishBatchesBacktracksWithinCommandBufferBudget() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let renderer = try MetalCropRenderer(device: device, size: 160, maxBatch: 1)
+        XCTAssertEqual(renderer.multiViewEdgeSlotCapacity, 1)
+
+        let truth = pose(tz: 0.5)
+        let base = SilhouetteEdgePolish.applyingDelta(
+            to: truth,
+            translationDelta: SIMD3(0.003, -0.001, 0),
+            rotationDelta: SIMD3(0, 0, 1.6 * .pi / 180)
+        )
+        let fixture = try makeSyntheticBoxFixture(device: device, truthPose: truth)
+        defer { fixture.cleanup() }
+
+        renderer.resetEdgePolishDiagnostics()
+        let result = try renderer.polishPoseEdges(
+            mesh: fixture.mesh, frame: fixture.frame, basePoseCentered: base
+        )
+        let diag = renderer.lastEdgePolishDiagnostics
+        XCTAssertTrue(result.moved)
+        XCTAssertGreaterThan(result.polishedEdgeScore, result.baseEdgeScore)
+        XCTAssertEqual(renderer.multiViewEdgeSlotCapacity, 1, "Single-view polish must not allocate extra multi-view slices")
+        XCTAssertEqual(diag.loadEdgeSamplesCalls, 0)
+        XCTAssertGreaterThan(diag.commandBufferCommits, 0)
+        XCTAssertLessThanOrEqual(
+            diag.commandBufferCommits, 28,
+            "Single-view polish exceeded batched command buffer budget: \(diag.commandBufferCommits)"
+        )
+        XCTAssertEqual(
+            diag.commandBufferCommits,
+            diag.extractionCommandBuffers + diag.scoreCommandBuffers + diag.irlsCommandBuffers
+        )
+    }
+
+    func testMultiViewBatchHelpersMatchSingleViewParityAndGrowSlices() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let renderer = try MetalCropRenderer(device: device, size: 160, maxBatch: 1)
+
+        let hx: Float = 0.05, hy: Float = 0.03, hz: Float = 0.04
+        let corners: [SIMD3<Float>] = [
+            SIMD3(-hx, -hy, -hz), SIMD3(hx, -hy, -hz), SIMD3(hx, hy, -hz), SIMD3(-hx, hy, -hz),
+            SIMD3(-hx, -hy, hz), SIMD3(hx, -hy, hz), SIMD3(hx, hy, hz), SIMD3(-hx, hy, hz),
+        ]
+        let triIndices: [(Int, Int, Int)] = [
+            (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
+            (0, 1, 5), (0, 5, 4), (2, 3, 7), (2, 7, 6),
+            (1, 2, 6), (1, 6, 5), (0, 4, 7), (0, 7, 3),
+        ]
+        let truth0 = pose(tz: 0.5)
+        let fixture = try makeSyntheticBoxFixture(device: device, truthPose: truth0)
+        defer { fixture.cleanup() }
+
+        let viewYaws: [Float] = [0, 12, -14]
+        let truthPoses = viewYaws.map { yaw in
+            pose(tx: yaw * 0.0005, ty: -yaw * 0.0003, tz: 0.5, yawDeg: yaw)
+        }
+        let frames = try truthPoses.map { p in
+            try makeSyntheticBoxFrame(device: device, corners: corners, triIndices: triIndices, truthPose: p)
+        }
+        let basePoses = truthPoses.map { p in
+            SilhouetteEdgePolish.applyingDelta(
+                to: p, translationDelta: SIMD3(0.0025, -0.001, 0), rotationDelta: SIMD3(0, 0, 1.0 * .pi / 180)
+            )
+        }
+        let S = SilhouetteEdgePolish.renderSize
+        let crops = zip(basePoses, frames).map { (p, f) in
+            PoseMath.computeCropWindow(
+                poseCentered: p, K: f.K, meshDiameter: fixture.mesh.diameter,
+                cropRatio: SilhouetteEdgePolish.cropRatio, outSize: S
+            )
+        }
+
+        // 1. Batched 3-view extraction in 1 command buffer.
+        renderer.resetEdgePolishDiagnostics()
+        let extractRequests = (0..<3).map { v in
+            EdgeSampleExtractionRequest(slot: v, frame: frames[v], poseCentered: basePoses[v], crop: crops[v])
+        }
+        let batchCounts = try renderer.extractEdgeSamplesBatch(mesh: fixture.mesh, requests: extractRequests)
+        XCTAssertEqual(renderer.edgePolishDiagnostics.commandBufferCommits, 1)
+        XCTAssertEqual(renderer.edgePolishDiagnostics.extractionCommandBuffers, 1)
+        XCTAssertEqual(renderer.edgePolishDiagnostics.totalExtractedViews, 3)
+        XCTAssertEqual(renderer.edgePolishDiagnostics.loadEdgeSamplesCalls, 0)
+        XCTAssertGreaterThanOrEqual(renderer.multiViewEdgeSlotCapacity, 3)
+
+        // Slot 0 remains aliased to edgeSampleBuffer/edgeSampleCountBuffer; all offsets 256-byte aligned.
+        let slot0Samples = try renderer.edgeSampleSlice(forSlot: 0)
+        let slot0Count = try renderer.edgeSampleCountSlice(forSlot: 0)
+        XCTAssertTrue(slot0Samples.buffer === renderer.edgeSampleBuffer)
+        XCTAssertEqual(slot0Samples.offset, 0)
+        XCTAssertTrue(slot0Count.buffer === renderer.edgeSampleCountBuffer)
+        XCTAssertEqual(slot0Count.offset, 0)
+        for slot in 0..<3 {
+            XCTAssertEqual(try renderer.edgeSampleSlice(forSlot: slot).offset % 256, 0)
+            XCTAssertEqual(try renderer.edgeSampleCountSlice(forSlot: slot).offset % 256, 0)
+            XCTAssertEqual(try renderer.edgePoseSlice(forSlot: slot).offset % 256, 0)
+            XCTAssertEqual(try renderer.edgePolishStatsSlice(forSlot: slot).offset % 256, 0)
+            XCTAssertEqual(try renderer.edgeIrlsPartialSlice(forSlot: slot).offset % 256, 0)
+        }
+
+        // 2. Batched 3-view x 3-candidate scoring in 1 command buffer.
+        let candidateSets: [[simd_float4x4]] = basePoses.map { base in
+            [
+                base,
+                SilhouetteEdgePolish.applyingDelta(to: base, translationDelta: SIMD3(-0.001, 0, 0), rotationDelta: .zero),
+                SilhouetteEdgePolish.applyingDelta(to: base, translationDelta: SIMD3(-0.002, 0.001, 0), rotationDelta: SIMD3(0, 0, -0.5 * .pi / 180)),
+            ]
+        }
+        let halfPixels = crops.map { 0.5 * ($0.right - $0.left) / Float(S) }
+        renderer.resetEdgePolishDiagnostics()
+        let scoreRequests = (0..<3).map { v in
+            EdgeScoreViewRequest(
+                slot: v, frame: frames[v], basePoseCentered: basePoses[v],
+                posesCentered: candidateSets[v], sampleCount: batchCounts[v],
+                sigma: 2.0, halfPixelNative: halfPixels[v]
+            )
+        }
+        let batchScores = try renderer.edgePolishScoresBatch(requests: scoreRequests)
+        XCTAssertEqual(renderer.edgePolishDiagnostics.commandBufferCommits, 1)
+        XCTAssertEqual(renderer.edgePolishDiagnostics.scoreCommandBuffers, 1)
+        XCTAssertEqual(renderer.edgePolishDiagnostics.totalScoredCandidates, 9)
+        XCTAssertEqual(renderer.edgePolishDiagnostics.loadEdgeSamplesCalls, 0)
+
+        // 3. Batched 3-view IRLS accumulation in 1 command buffer.
+        renderer.resetEdgePolishDiagnostics()
+        let irlsRequests = (0..<3).map { v in
+            EdgeIrlsViewRequest(
+                slot: v, frame: frames[v], poseCentered: basePoses[v], referencePose: basePoses[v],
+                sampleCount: batchCounts[v], sigma: 2.0, halfPixelNative: halfPixels[v],
+                radiusPx: 6.0, stepPx: 0.5, gridCount: 25, residualScalePx: 4.5, ambiguityGuardPx: 4.0
+            )
+        }
+        let batchSystems = try renderer.edgeIrlsSystemsBatch(requests: irlsRequests)
+        XCTAssertEqual(renderer.edgePolishDiagnostics.commandBufferCommits, 1)
+        XCTAssertEqual(renderer.edgePolishDiagnostics.irlsCommandBuffers, 1)
+        XCTAssertEqual(renderer.edgePolishDiagnostics.totalIrlsViews, 3)
+        XCTAssertEqual(renderer.edgePolishDiagnostics.loadEdgeSamplesCalls, 0)
+
+        // 4. Compare against serialized single-view slot-0 extraction + scoring + IRLS.
+        for v in 0..<3 {
+            let singleSamples = try renderer.extractEdgeSamples(
+                mesh: fixture.mesh, frame: frames[v], poseCentered: basePoses[v], crop: crops[v]
+            )
+            XCTAssertEqual(singleSamples.count, batchCounts[v])
+            renderer.loadEdgeSamples(singleSamples)
+            let singleScores = try renderer.edgePolishScores(
+                frame: frames[v], basePoseCentered: basePoses[v],
+                posesCentered: candidateSets[v], sampleCount: singleSamples.count,
+                sigma: 2.0, halfPixelNative: halfPixels[v]
+            )
+            XCTAssertEqual(singleScores, batchScores[v])
+            let singleSystem = try renderer.edgeIrlsSystem(
+                frame: frames[v], poseCentered: basePoses[v], referencePose: basePoses[v],
+                sampleCount: singleSamples.count, sigma: 2.0, halfPixelNative: halfPixels[v],
+                radiusPx: 6.0, stepPx: 0.5, gridCount: 25, residualScalePx: 4.5, ambiguityGuardPx: 4.0
+            )
+            XCTAssertEqual(singleSystem.inlierCount, batchSystems[v].inlierCount)
+            XCTAssertEqual(singleSystem.matchedCount, batchSystems[v].matchedCount)
+            XCTAssertEqual(singleSystem.weightSum, batchSystems[v].weightSum, accuracy: 1e-6)
+            for i in 0..<6 {
+                XCTAssertEqual(singleSystem.b[i], batchSystems[v].b[i], accuracy: 1e-5)
+            }
+            for i in 0..<36 {
+                XCTAssertEqual(singleSystem.h[i], batchSystems[v].h[i], accuracy: 1e-5)
+            }
+        }
+
+        // 5. Dynamic slice growth beyond initial capacity (e.g., 5 views) succeeds without truncation.
+        let fiveRequests = (0..<5).map { slot in
+            let v = slot % 3
+            return EdgeSampleExtractionRequest(slot: slot, frame: frames[v], poseCentered: basePoses[v], crop: crops[v])
+        }
+        let fiveCounts = try renderer.extractEdgeSamplesBatch(mesh: fixture.mesh, requests: fiveRequests)
+        XCTAssertGreaterThanOrEqual(renderer.multiViewEdgeSlotCapacity, 5)
+        for slot in 0..<5 {
+            XCTAssertEqual(fiveCounts[slot], batchCounts[slot % 3])
+        }
+    }
 }

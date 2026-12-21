@@ -43,6 +43,37 @@ struct Stage0PassCounts: Equatable, Sendable {
     var totalEncoders: Int { renderEncoders + computeEncoders }
 }
 
+/// Lightweight telemetry counters for silhouette edge polish GPU command buffers and copies.
+struct EdgePolishDiagnostics: Equatable, Sendable {
+    var commandBufferCommits: Int = 0
+    var extractionCommandBuffers: Int = 0
+    var scoreCommandBuffers: Int = 0
+    var irlsCommandBuffers: Int = 0
+    var loadEdgeSamplesCalls: Int = 0
+    var totalScoredCandidates: Int = 0
+    var totalExtractedViews: Int = 0
+    var totalIrlsViews: Int = 0
+
+    func delta(since start: EdgePolishDiagnostics) -> EdgePolishDiagnostics {
+        EdgePolishDiagnostics(
+            commandBufferCommits: commandBufferCommits - start.commandBufferCommits,
+            extractionCommandBuffers: extractionCommandBuffers - start.extractionCommandBuffers,
+            scoreCommandBuffers: scoreCommandBuffers - start.scoreCommandBuffers,
+            irlsCommandBuffers: irlsCommandBuffers - start.irlsCommandBuffers,
+            loadEdgeSamplesCalls: loadEdgeSamplesCalls - start.loadEdgeSamplesCalls,
+            totalScoredCandidates: totalScoredCandidates - start.totalScoredCandidates,
+            totalExtractedViews: totalExtractedViews - start.totalExtractedViews,
+            totalIrlsViews: totalIrlsViews - start.totalIrlsViews
+        )
+    }
+}
+
+/// Buffer + 256-byte-aligned byte offset identifying one per-view GPU slice.
+struct EdgeBufferSlice {
+    let buffer: MTLBuffer
+    let offset: Int
+}
+
 struct DinoSampleUniforms {
     var cropRectDisplay: SIMD4<Float>
     var outSize: UInt32
@@ -159,6 +190,16 @@ final class MetalCropRenderer: @unchecked Sendable {
     let edgeSampleCountBuffer: MTLBuffer
     let edgePoseBuffer: MTLBuffer
     let edgeIrlsPartialBuffer: MTLBuffer
+    private var extraEdgeSampleBuffer: MTLBuffer?
+    private var extraEdgeSampleCountBuffer: MTLBuffer?
+    private var extraEdgePoseBuffer: MTLBuffer?
+    private var extraEdgePolishStatsBuffer: MTLBuffer?
+    private var extraEdgeIrlsPartialBuffer: MTLBuffer?
+    private var extraEdgeSlotCapacity: Int = 0
+    /// Total number of per-view edge buffer slots currently allocated (slot 0 is always pre-allocated).
+    var multiViewEdgeSlotCapacity: Int { 1 + extraEdgeSlotCapacity }
+    private(set) var edgePolishDiagnostics = EdgePolishDiagnostics()
+    private(set) var lastEdgePolishDiagnostics = EdgePolishDiagnostics()
     let depthStencilState: MTLDepthStencilState
     private struct Stage0Atlas {
         let color: MTLTexture
@@ -384,6 +425,163 @@ final class MetalCropRenderer: @unchecked Sendable {
         textureCacheLock.lock()
         defer { textureCacheLock.unlock() }
         snapshotDiagnostics = FrameSnapshotDiagnostics()
+    }
+
+    func resetEdgePolishDiagnostics() {
+        edgePolishDiagnostics = EdgePolishDiagnostics()
+        lastEdgePolishDiagnostics = EdgePolishDiagnostics()
+    }
+
+    func recordEdgePolishLoad() {
+        edgePolishDiagnostics.loadEdgeSamplesCalls += 1
+    }
+
+    func recordEdgePolishExtraction(viewCount: Int) {
+        edgePolishDiagnostics.commandBufferCommits += 1
+        edgePolishDiagnostics.extractionCommandBuffers += 1
+        edgePolishDiagnostics.totalExtractedViews += viewCount
+    }
+
+    func recordEdgePolishScores(candidateCount: Int) {
+        edgePolishDiagnostics.commandBufferCommits += 1
+        edgePolishDiagnostics.scoreCommandBuffers += 1
+        edgePolishDiagnostics.totalScoredCandidates += candidateCount
+    }
+
+    func recordEdgePolishIrls(viewCount: Int) {
+        edgePolishDiagnostics.commandBufferCommits += 1
+        edgePolishDiagnostics.irlsCommandBuffers += 1
+        edgePolishDiagnostics.totalIrlsViews += viewCount
+    }
+
+    func recordLastEdgePolishDiagnostics(since start: EdgePolishDiagnostics) {
+        lastEdgePolishDiagnostics = edgePolishDiagnostics.delta(since: start)
+    }
+
+    private static func alignedEdgeSliceBytes(_ rawBytes: Int) -> Int {
+        (rawBytes + 255) & ~255
+    }
+
+    static var edgeSampleSliceBytes: Int {
+        alignedEdgeSliceBytes(SilhouetteEdgePolish.sampleCapacity * MemoryLayout<EdgeSample>.stride)
+    }
+
+    static var edgeSampleCountSliceBytes: Int {
+        alignedEdgeSliceBytes(MemoryLayout<UInt32>.stride)
+    }
+
+    static var edgePoseSliceBytes: Int {
+        alignedEdgeSliceBytes(SilhouetteEdgePolish.maxCandidatesPerBatch * MemoryLayout<simd_float4x4>.stride)
+    }
+
+    static var edgePolishStatsSliceBytes: Int {
+        alignedEdgeSliceBytes(SilhouetteEdgePolish.maxCandidatesPerBatch * 4 * MemoryLayout<UInt32>.stride)
+    }
+
+    static var edgeIrlsPartialSliceBytes: Int {
+        alignedEdgeSliceBytes(Self.edgeIrlsGroupCount * Self.edgeIrlsPartialStride * MemoryLayout<Float>.stride)
+    }
+
+    /// Lazily allocate (or grow) 256-byte-aligned per-view GPU edge buffer slices for slots `1..<requiredViews`.
+    /// Slot 0 always remains aliased to the pre-allocated `edgeSampleBuffer` / `edgeSampleCountBuffer`.
+    func ensureMultiViewEdgeCapacity(_ requiredViews: Int) throws {
+        guard requiredViews > multiViewEdgeSlotCapacity else { return }
+        let newExtraCapacity = requiredViews - 1
+        guard let newSamples = device.makeBuffer(
+            length: newExtraCapacity * Self.edgeSampleSliceBytes, options: .storageModeShared
+        ),
+              let newCounts = device.makeBuffer(
+                  length: newExtraCapacity * Self.edgeSampleCountSliceBytes, options: .storageModeShared
+              ),
+              let newPoses = device.makeBuffer(
+                  length: newExtraCapacity * Self.edgePoseSliceBytes, options: .storageModeShared
+              ),
+              let newStats = device.makeBuffer(
+                  length: newExtraCapacity * Self.edgePolishStatsSliceBytes, options: .storageModeShared
+              ),
+              let newIrls = device.makeBuffer(
+                  length: newExtraCapacity * Self.edgeIrlsPartialSliceBytes, options: .storageModeShared
+              ) else {
+            throw RenderError.batchEncodingFailed
+        }
+        // Preserve any previously extracted resident samples/counts when growing capacity.
+        if extraEdgeSlotCapacity > 0 {
+            if let oldSamples = extraEdgeSampleBuffer {
+                memcpy(
+                    newSamples.contents(),
+                    oldSamples.contents(),
+                    extraEdgeSlotCapacity * Self.edgeSampleSliceBytes
+                )
+            }
+            if let oldCounts = extraEdgeSampleCountBuffer {
+                memcpy(
+                    newCounts.contents(),
+                    oldCounts.contents(),
+                    extraEdgeSlotCapacity * Self.edgeSampleCountSliceBytes
+                )
+            }
+        }
+        extraEdgeSampleBuffer = newSamples
+        extraEdgeSampleCountBuffer = newCounts
+        extraEdgePoseBuffer = newPoses
+        extraEdgePolishStatsBuffer = newStats
+        extraEdgeIrlsPartialBuffer = newIrls
+        extraEdgeSlotCapacity = newExtraCapacity
+    }
+
+    func edgeSampleSlice(forSlot slot: Int) throws -> EdgeBufferSlice {
+        if slot == 0 {
+            return EdgeBufferSlice(buffer: edgeSampleBuffer, offset: 0)
+        }
+        let extraIdx = slot - 1
+        guard extraIdx >= 0, extraIdx < extraEdgeSlotCapacity, let buf = extraEdgeSampleBuffer else {
+            throw RenderError.batchEncodingFailed
+        }
+        return EdgeBufferSlice(buffer: buf, offset: extraIdx * Self.edgeSampleSliceBytes)
+    }
+
+    func edgeSampleCountSlice(forSlot slot: Int) throws -> EdgeBufferSlice {
+        if slot == 0 {
+            return EdgeBufferSlice(buffer: edgeSampleCountBuffer, offset: 0)
+        }
+        let extraIdx = slot - 1
+        guard extraIdx >= 0, extraIdx < extraEdgeSlotCapacity, let buf = extraEdgeSampleCountBuffer else {
+            throw RenderError.batchEncodingFailed
+        }
+        return EdgeBufferSlice(buffer: buf, offset: extraIdx * Self.edgeSampleCountSliceBytes)
+    }
+
+    func edgePoseSlice(forSlot slot: Int) throws -> EdgeBufferSlice {
+        if slot == 0 {
+            return EdgeBufferSlice(buffer: edgePoseBuffer, offset: 0)
+        }
+        let extraIdx = slot - 1
+        guard extraIdx >= 0, extraIdx < extraEdgeSlotCapacity, let buf = extraEdgePoseBuffer else {
+            throw RenderError.batchEncodingFailed
+        }
+        return EdgeBufferSlice(buffer: buf, offset: extraIdx * Self.edgePoseSliceBytes)
+    }
+
+    func edgePolishStatsSlice(forSlot slot: Int) throws -> EdgeBufferSlice {
+        if slot == 0 {
+            return EdgeBufferSlice(buffer: edgePolishStatsBuffer, offset: 0)
+        }
+        let extraIdx = slot - 1
+        guard extraIdx >= 0, extraIdx < extraEdgeSlotCapacity, let buf = extraEdgePolishStatsBuffer else {
+            throw RenderError.batchEncodingFailed
+        }
+        return EdgeBufferSlice(buffer: buf, offset: extraIdx * Self.edgePolishStatsSliceBytes)
+    }
+
+    func edgeIrlsPartialSlice(forSlot slot: Int) throws -> EdgeBufferSlice {
+        if slot == 0 {
+            return EdgeBufferSlice(buffer: edgeIrlsPartialBuffer, offset: 0)
+        }
+        let extraIdx = slot - 1
+        guard extraIdx >= 0, extraIdx < extraEdgeSlotCapacity, let buf = extraEdgeIrlsPartialBuffer else {
+            throw RenderError.batchEncodingFailed
+        }
+        return EdgeBufferSlice(buffer: buf, offset: extraIdx * Self.edgeIrlsPartialSliceBytes)
     }
 
     /// Flush unreferenced textures from the CoreVideo Metal texture cache so ARKit
