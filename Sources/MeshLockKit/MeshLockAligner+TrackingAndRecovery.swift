@@ -22,8 +22,21 @@ extension MeshLockAligner {
         let (detector, renderer) = try requirePipeline()
         let peak = try withOptionalSnapshot(
             frame: frame, renderer: renderer, includeDepth: false
-        ) { snapshot in
-            try detector.quickPresenceCheck(
+        ) { snapshot -> Float in
+            if cadZones.count >= 2, let fullMesh = activeMesh {
+                let directZonesOnly = fullMesh.diameter > CADZonePartitionConfig.default.directZoneRoutingDiameterMeters
+                let scored = try detector.scoreZonesSinglePass(
+                    zones: cadZones,
+                    includeActiveFullBank: !directZonesOnly,
+                    gpuFrame: snapshot,
+                    depthBuffer: frame.depthBuffer,
+                    renderer: renderer,
+                    rotation90CW: frame.rotation90CW
+                )
+                let bestZone = scored.zoneScores.map(\.presenceScore).max() ?? 0
+                return directZonesOnly ? bestZone : max(scored.fullPresenceScore, bestZone)
+            }
+            return try detector.quickPresenceCheck(
                 gpuFrame: snapshot,
                 depthBuffer: frame.depthBuffer,
                 renderer: renderer,
@@ -66,6 +79,17 @@ extension MeshLockAligner {
         }
     }
 
+    struct SingleMeshPassAResult {
+        let detection: DINOv2CadDetector.DetectionResult
+        let searchSeeds: [SIMD3<Float>]
+        let maskedSnapshot: GPUFrameSnapshot
+        let registration: RegistrationResult
+        let quality: LockQualityMetrics
+        let shortlistStop: FastShortlistStop?
+        let detectMs: Double
+        let regMs: Double
+    }
+
     private func alignWithSnapshot(
         frame: RGBDInputFrame,
         snapshot: GPUFrameSnapshot,
@@ -76,6 +100,123 @@ extension MeshLockAligner {
         engine: FoundationPoseEngine,
         progress: ((Float) -> Void)?
     ) throws -> AlignmentResult? {
+        if cadZones.count >= 2, let fullMesh = activeMesh {
+            let directThreshold = CADZonePartitionConfig.default.directZoneRoutingDiameterMeters
+            if fullMesh.diameter > directThreshold {
+                // Multi-meter CAD (e.g. 6–12 m bus chassis): route directly through local
+                // sub-CAD zones without paying for a doomed full-chassis pass.
+                return try alignViaLargeCADZones(
+                    frame: frame,
+                    snapshot: snapshot,
+                    validHint: validHint,
+                    effectiveSpeed: effectiveSpeed,
+                    detector: detector,
+                    renderer: renderer,
+                    engine: engine,
+                    fullMesh: fullMesh,
+                    progress: progress
+                )
+            }
+
+            // Medium-large CAD (1.6–2.5 m, e.g. 1.5 m industrial frame): try normal full-CAD
+            // first so full/moderate views keep full-mesh latency, and fall through to local
+            // zones whenever the full pass does not achieve `.trackerReady`.
+            let totalStart = CFAbsoluteTimeGetCurrent()
+            var maxReportedProgress: Float = 0
+            let monotonicProgress: ((Float) -> Void)? = progress.map { callback in
+                { value in
+                    let clamped = min(max(value, 0), 1)
+                    if clamped > maxReportedProgress {
+                        maxReportedProgress = clamped
+                        callback(clamped)
+                    }
+                }
+            }
+
+            let fullResult = try alignActiveMeshWithSnapshot(
+                frame: frame,
+                snapshot: snapshot,
+                validHint: validHint,
+                effectiveSpeed: effectiveSpeed,
+                detector: detector,
+                renderer: renderer,
+                engine: engine,
+                progress: monotonicProgress.map { cb in { frac in cb(0.55 * frac) } }
+            )
+            if let fullResult, fullResult.grade == .trackerReady {
+                monotonicProgress?(1.0)
+                return fullResult
+            }
+
+            let zoneResult = try alignViaLargeCADZones(
+                frame: frame,
+                snapshot: snapshot,
+                validHint: validHint,
+                effectiveSpeed: effectiveSpeed,
+                detector: detector,
+                renderer: renderer,
+                engine: engine,
+                fullMesh: fullMesh,
+                progress: monotonicProgress.map { cb in { frac in cb(0.55 + 0.45 * frac) } }
+            )
+            monotonicProgress?(1.0)
+
+            let chosen: AlignmentResult?
+            switch (fullResult, zoneResult) {
+            case let (full?, zone?):
+                chosen = Self.isBetterCandidate(zone.quality, than: full.quality) ? zone : full
+            case let (nil, zone?):
+                chosen = zone
+            case let (full?, nil):
+                chosen = full
+            case (nil, nil):
+                chosen = nil
+            }
+            guard let winner = chosen else { return nil }
+            let totalMs = (CFAbsoluteTimeGetCurrent() - totalStart) * 1000.0
+            return AlignmentResult(
+                cvCamFromCAD: winner.cvCamFromCAD,
+                bestScore: winner.bestScore,
+                dinoPeakScore: winner.dinoPeakScore,
+                quality: winner.quality,
+                hypothesesEvaluated: (fullResult?.hypothesesEvaluated ?? 0) + (zoneResult?.hypothesesEvaluated ?? 0),
+                seedCount: winner.seedCount,
+                priorCount: winner.priorCount,
+                isPartialOrClipped: winner.isPartialOrClipped,
+                projectedDiameterFraction: winner.projectedDiameterFraction,
+                isCloseUpView: winner.isCloseUpView,
+                acceptedFastShortlist: winner.acceptedFastShortlist,
+                fastShortlistStop: winner.fastShortlistStop,
+                escalatedToFull: winner.escalatedToFull,
+                preEscalationGrade: winner.preEscalationGrade,
+                elapsedMs: totalMs,
+                gradeOverride: winner.gradeOverride
+            )
+        }
+
+        return try alignActiveMeshWithSnapshot(
+            frame: frame,
+            snapshot: snapshot,
+            validHint: validHint,
+            effectiveSpeed: effectiveSpeed,
+            detector: detector,
+            renderer: renderer,
+            engine: engine,
+            progress: progress
+        )
+    }
+
+    func runSingleMeshPassA(
+        frame: RGBDInputFrame,
+        snapshot: GPUFrameSnapshot,
+        validHint: SIMD2<Float>?,
+        effectiveSpeed: RegistrationSpeed,
+        detector: DINOv2CadDetector,
+        renderer: MetalCropRenderer,
+        engine: FoundationPoseEngine,
+        runConsensusRescue: Bool,
+        progress: ((Float) -> Void)?
+    ) throws -> SingleMeshPassAResult? {
         let detectStart = CFAbsoluteTimeGetCurrent()
         var detections: [DINOv2CadDetector.DetectionResult] = []
         let rotSteps = (effectiveSpeed == .precision) ? 4 : 1
@@ -193,21 +334,7 @@ extension MeshLockAligner {
             ])
         }
 
-        func makeQuality(_ reg: RegistrationResult) -> LockQualityMetrics {
-            LockQualityMetrics(
-                scoreNetLogit: reg.bestScore,
-                dinoPeakScore: det.peakScore,
-                visibleInlierFraction: reg.winnerComponents.inlierFraction,
-                freeSpaceViolationFraction: reg.winnerComponents.violationFraction,
-                visibleEdgeScore: reg.winnerComponents.edgeScore,
-                validDepthFraction: reg.winnerComponents.validFraction,
-                distanceMeters: reg.winnerComponents.tz,
-                agreeingHypotheses: reg.agreeingHypotheses
-            )
-        }
-
-        let canEscalate = (effectiveSpeed != .full && effectiveSpeed != .precision && configuration.escalateOnMarginalFit)
-        var bestReg = try engine.register(
+        let bestReg = try engine.register(
             frame: maskedSnapshot,
             seedCentersCam: searchSeeds,
             gravityUpInCvCam: frame.gravityUpInCvCam,
@@ -215,19 +342,25 @@ extension MeshLockAligner {
             priorRotations: searchPriors,
             fastPoseCulling: configuration.fastPoseCulling,
             optimizeFastFallback: configuration.optimizeFastFallback,
-            progress: canEscalate ? { frac in progress?(0.55 * frac) } : progress
+            progress: progress
         )
         let shortlistStop = bestReg.fastShortlistStop
-        var bestQuality = makeQuality(bestReg)
+        var bestQuality = LockQualityMetrics(
+            scoreNetLogit: bestReg.bestScore,
+            dinoPeakScore: det.peakScore,
+            visibleInlierFraction: bestReg.winnerComponents.inlierFraction,
+            freeSpaceViolationFraction: bestReg.winnerComponents.violationFraction,
+            visibleEdgeScore: bestReg.winnerComponents.edgeScore,
+            validDepthFraction: bestReg.winnerComponents.validFraction,
+            distanceMeters: bestReg.winnerComponents.tz,
+            agreeingHypotheses: bestReg.agreeingHypotheses
+        )
         var totalRegMs = bestReg.elapsedMs
-        var totalHypotheses = bestReg.hypothesesEvaluated
-        var didEscalate = false
-        var preEscalationGrade: LockConfidenceGrade?
 
         // Bounded local basin-consensus rescue before paying for a dense Full escalation.
         // Runs only when consensus is the sole failing Ready gate and all depth/edge/neural
         // bars already pass; probes use a stricter 8 mm / 6° local convergence tolerance.
-        if canEscalate {
+        if runConsensusRescue {
             totalRegMs += try tryFastConsensusRescue(
                 frame: maskedSnapshot,
                 registration: bestReg,
@@ -237,6 +370,55 @@ extension MeshLockAligner {
             )
         }
 
+        return SingleMeshPassAResult(
+            detection: det,
+            searchSeeds: searchSeeds,
+            maskedSnapshot: maskedSnapshot,
+            registration: bestReg,
+            quality: bestQuality,
+            shortlistStop: shortlistStop,
+            detectMs: detectMs,
+            regMs: totalRegMs
+        )
+    }
+
+    private func alignActiveMeshWithSnapshot(
+        frame: RGBDInputFrame,
+        snapshot: GPUFrameSnapshot,
+        validHint: SIMD2<Float>?,
+        effectiveSpeed: RegistrationSpeed,
+        detector: DINOv2CadDetector,
+        renderer: MetalCropRenderer,
+        engine: FoundationPoseEngine,
+        progress: ((Float) -> Void)?
+    ) throws -> AlignmentResult? {
+        let canEscalate = (effectiveSpeed != .full && effectiveSpeed != .precision && configuration.escalateOnMarginalFit)
+        guard let passA = try runSingleMeshPassA(
+            frame: frame,
+            snapshot: snapshot,
+            validHint: validHint,
+            effectiveSpeed: effectiveSpeed,
+            detector: detector,
+            renderer: renderer,
+            engine: engine,
+            runConsensusRescue: canEscalate,
+            progress: canEscalate ? { frac in progress?(0.55 * frac) } : progress
+        ) else {
+            return nil
+        }
+
+        let det = passA.detection
+        let searchSeeds = passA.searchSeeds
+        let maskedSnapshot = passA.maskedSnapshot
+        let detectMs = passA.detectMs
+        let shortlistStop = passA.shortlistStop
+        var bestReg = passA.registration
+        var bestQuality = passA.quality
+        var totalRegMs = passA.regMs
+        var totalHypotheses = bestReg.hypothesesEvaluated
+        var didEscalate = false
+        var preEscalationGrade: LockConfidenceGrade?
+
         if canEscalate && bestQuality.evaluateGrade() != .trackerReady {
             didEscalate = true
             preEscalationGrade = bestQuality.evaluateGrade()
@@ -245,19 +427,31 @@ extension MeshLockAligner {
                 "fast_fit": Double(bestReg.agreeingHypotheses),
                 "fast_inlier": Double(bestQuality.visibleInlierFraction),
             ])
-            // Escalate with a dense 3D sphere + 6-roll prior sweep on the primary seed
-            // (keeps escalation latency bounded to ~0.8 s and avoids flooding finalists
-            // with multi-seed flat-surface duplicates on cropped/mismatched views).
+            // Preserve shift/secondary seeds when the view is partial or clipped so off-center
+            // observations can escape a wrong primary patch center; non-partial views stay on
+            // the primary seed to keep escalation latency bounded and avoid flat-surface duplicates.
+            let escalatedSeeds = det.isPartialOrClipped
+                ? Array(searchSeeds.prefix(3))
+                : Array(det.seedCentersCam.prefix(1))
             let fullReg = try engine.register(
                 frame: maskedSnapshot,
-                seedCentersCam: Array(det.seedCentersCam.prefix(1)),
+                seedCentersCam: escalatedSeeds,
                 gravityUpInCvCam: frame.gravityUpInCvCam,
                 speed: .full,
                 priorRotations: det.priorRotations,
                 escalatedFull: true,
                 progress: { frac in progress?(0.55 + 0.45 * frac) }
             )
-            var fullQuality = makeQuality(fullReg)
+            var fullQuality = LockQualityMetrics(
+                scoreNetLogit: fullReg.bestScore,
+                dinoPeakScore: det.peakScore,
+                visibleInlierFraction: fullReg.winnerComponents.inlierFraction,
+                freeSpaceViolationFraction: fullReg.winnerComponents.violationFraction,
+                visibleEdgeScore: fullReg.winnerComponents.edgeScore,
+                validDepthFraction: fullReg.winnerComponents.validFraction,
+                distanceMeters: fullReg.winnerComponents.tz,
+                agreeingHypotheses: fullReg.agreeingHypotheses
+            )
             totalRegMs += fullReg.elapsedMs
             totalHypotheses += fullReg.hypothesesEvaluated
             // A trimmed escalation pool can leave the winning Full pose with only 1–2
@@ -327,7 +521,7 @@ extension MeshLockAligner {
 
     /// Bounded local basin-consensus rescue shared by the Fast and Full passes.
     /// Returns the probe elapsed time in milliseconds (0 when the rescue gate is not met).
-    private func tryFastConsensusRescue(
+    func tryFastConsensusRescue(
         frame: GPUFrameSnapshot,
         registration: RegistrationResult,
         quality: inout LockQualityMetrics,

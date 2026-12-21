@@ -151,7 +151,13 @@ extension FoundationPoseEngine {
                     stop: &shortlistStop
                 )
             } else {
-                result = try registerUpright(frame: frame, ranked: ranked.map(\.pose), start: t0)
+                let uprightRanked = ranked.filter { $0.rank.isFinite }.map(\.pose)
+                result = try registerUpright(
+                    frame: frame,
+                    ranked: uprightRanked,
+                    start: t0,
+                    applyEdgePolish: applyEdgePolish
+                )
             }
             if let result {
                 progress?(1)

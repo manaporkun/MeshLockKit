@@ -128,10 +128,10 @@ if let hit = try aligner.align(frame: frame, hintSensorUV: tappedSensorUV),
 ## Testing
 
 ```bash
-swift test -c release                            # 217 MeshLockKit + 3 MeshLockARKit XCTests
+swift test -c release                            # 233 MeshLockKit + 3 MeshLockARKit XCTests
 swift test -c release --filter LockQualityTests  # Grade & handoff logic without model weights
 python3 -m unittest scripts/test_export_scripts.py -v  # Offline export script checks
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build && ctest --test-dir build --output-on-failure  # 426 C99 checks
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build && ctest --test-dir build --output-on-failure  # 437 C99 checks
 ```
 
 Optional environment variables for local fixtures: `MESHLOCK_TEST_COREML_DIR`, `MESHLOCK_TEST_CAD`, `MESHLOCK_TEST_MULTIVIEW_MESH`, `MESHLOCK_TEST_MULTIVIEW_CLIP`.

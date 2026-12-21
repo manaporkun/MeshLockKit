@@ -18,22 +18,17 @@ extension DINOv2CadDetector {
         let maxScore: Float
     }
 
-    /// Vote template viewpoints with the core hot patches' top-5 FG matches (squared
-    /// positive similarities) and return the top-K rotations converted to native sensor axes.
-    /// Standard hot patches vote in the standard ring; close-up hot patches additionally
-    /// vote into the close-up ring weighted by their LiDAR close-up gate weight. Reuses
-    /// the already-computed similarity matrices — no extra DINO/matmul.
-    func votedPriorRotations(
+    /// Accumulate per-template-view squared top-5 similarity votes over `hotPatches`.
+    /// Reuses the already-computed similarity matrices — no extra DINO/matmul.
+    func computeViewpointVotes(
         fgSim: [Float],
         closeUpFgSim: [Float]? = nil,
         closeUpPatchWeights: [Float]? = nil,
-        hotPatches: [Int],
-        rotation90CW: UInt32,
-        topK: Int = 4
-    ) -> (rotations: [simd_float3x3], viewIds: [Int]) {
+        hotPatches: [Int]
+    ) -> [Float] {
         let numViews = templateRotations.count
         guard numViews > 0, fgCount == fgViewIds.count, fgSim.count == patchCount * fgCount else {
-            return ([], [])
+            return []
         }
         var votes = [Float](repeating: 0, count: numViews)
         let kTop = min(5, fgCount)
@@ -92,6 +87,29 @@ extension DINOv2CadDetector {
                 }
             }
         }
+        return votes
+    }
+
+    /// Vote template viewpoints with the core hot patches' top-5 FG matches (squared
+    /// positive similarities) and return the top-K rotations converted to native sensor axes.
+    /// Standard hot patches vote in the standard ring; close-up hot patches additionally
+    /// vote into the close-up ring weighted by their LiDAR close-up gate weight. Reuses
+    /// the already-computed similarity matrices — no extra DINO/matmul.
+    func votedPriorRotations(
+        fgSim: [Float],
+        closeUpFgSim: [Float]? = nil,
+        closeUpPatchWeights: [Float]? = nil,
+        hotPatches: [Int],
+        rotation90CW: UInt32,
+        topK: Int = 4
+    ) -> (rotations: [simd_float3x3], viewIds: [Int]) {
+        let votes = computeViewpointVotes(
+            fgSim: fgSim,
+            closeUpFgSim: closeUpFgSim,
+            closeUpPatchWeights: closeUpPatchWeights,
+            hotPatches: hotPatches
+        )
+        guard !votes.isEmpty else { return ([], []) }
         let ranked = votes.enumerated().sorted { a, b in
             a.element != b.element ? a.element > b.element : a.offset < b.offset
         }
@@ -100,6 +118,19 @@ extension DINOv2CadDetector {
             PoseMath.sensorPriorRotation(templateRotation: templateRotations[$0], rotation90CW: rotation90CW)
         }
         return (rots, ids)
+    }
+
+    /// True when the observed view is genuinely frame-clipped, oversized (`>= 0.90` of frame
+    /// short side), or occluded by a closer foreground object — NOT merely because an unclipped
+    /// blob has a smaller 3D extent than `objectDiameter` (which is also a smaller wrong-CAD signature).
+    static func isViewClippedOrOccluded(
+        touchesFrameBorder: Bool,
+        projectedDiameterFraction: Float,
+        hasForegroundOcclusion: Bool
+    ) -> Bool {
+        let clippedByFrame = touchesFrameBorder
+            || (projectedDiameterFraction.isFinite && projectedDiameterFraction >= 0.90)
+        return clippedByFrame || hasForegroundOcclusion
     }
 
     // MARK: - Peak Connected Components & 3D LiDAR Seeds
@@ -375,6 +406,11 @@ extension DINOv2CadDetector {
                 let touchesTop = minSV <= 6
                 let touchesBottom = maxSV >= dH - 7
                 let clipped = touchesLeft || touchesRight || touchesTop || touchesBottom
+                let isClippedByFrame = Self.isViewClippedOrOccluded(
+                    touchesFrameBorder: clipped,
+                    projectedDiameterFraction: primaryProjectedDiameterFraction,
+                    hasForegroundOcclusion: false
+                )
 
                 if clipped {
                     anyPartialOrClipped = true
@@ -395,6 +431,9 @@ extension DINOv2CadDetector {
                         }
                     }
                 } else {
+                    if isClippedByFrame {
+                        anyPartialOrClipped = true
+                    }
                     // General 3D ray-occlusion physics (works for any occluder & any CAD model):
                     // Probe 8 compass directions around the visible hot CAD blob in LiDAR depth.
                     // A true foreground occluder is strictly closer along camera rays (dz > 8 mm)
@@ -460,7 +499,9 @@ extension DINOv2CadDetector {
                             seeds.append(s2); shiftSeeds.append(s2)
                         }
                     } else if medZ < 0.40 || hasPartialExtent() {
-                        anyPartialOrClipped = true
+                        // Emit a deeper center-push seed for thick head-on or close faces,
+                        // WITHOUT setting `anyPartialOrClipped = true` on unclipped/unoccluded
+                        // smaller blobs (which would bypass `passesPhysicalAndGlobalPreGate`).
                         if !closeUpLarge {
                             let s1 = surfacePt + viewDir * (0.62 * radius)
                             seeds.append(s1); shiftSeeds.append(s1)

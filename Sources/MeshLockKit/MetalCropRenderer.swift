@@ -920,6 +920,20 @@ final class MetalCropRenderer: @unchecked Sendable {
         return (depthSlot, dBytesPerRow * dH)
     }
 
+    /// Dynamic far clip plane preventing clipping of large/multi-meter CAD meshes.
+    static func dynamicZFar(poseZ: Float, meshRadius: Float) -> Float {
+        let z = poseZ.isFinite ? max(poseZ, 0) : 0
+        let r = meshRadius.isFinite ? max(meshRadius, 0) : 0
+        return max(10.0, z + r * 2.5 + 1.0)
+    }
+
+    /// Dynamic far clip plane for 224x224 CAD template renders (prevents >6.89 m blackout).
+    static func templateZFar(poseZ: Float, meshDiameter: Float) -> Float {
+        let z = poseZ.isFinite ? max(poseZ, 0) : 0
+        let d = meshDiameter.isFinite ? max(meshDiameter, 0) : 0
+        return max(10.0, z + d + 2.0)
+    }
+
     /// Hardware-rasterize and GPU-pack one batch of centered CAD crops into
     /// `renderBuf`/`obsBuf`. The caller owns and commits the command buffer.
     func renderBatchCrops(
@@ -976,7 +990,7 @@ final class MetalCropRenderer: @unchecked Sendable {
                 cropBBox: crop.renderBBox,
                 outSize: SIMD2<Float>(Float(size), Float(size)),
                 zNear: 0.01,
-                zFar: 10.0
+                zFar: Self.dynamicZFar(poseZ: pose.columns.3.z, meshRadius: mesh.radius)
             )
             if let rEnc = cmd.makeRenderCommandEncoder(descriptor: rp) {
                 rEnc.setRenderPipelineState(renderPipeline)
@@ -1126,7 +1140,7 @@ final class MetalCropRenderer: @unchecked Sendable {
                 cropBBox: crop.renderBBox,
                 outSize: SIMD2<Float>(Float(size), Float(size)),
                 zNear: 0.01,
-                zFar: 10.0
+                zFar: Self.dynamicZFar(poseZ: pose.columns.3.z, meshRadius: mesh.radius)
             )
             rEnc.setVertexBytes(&rUniforms, length: MemoryLayout<RenderUniforms>.stride, index: 1)
             rEnc.drawIndexedPrimitives(
@@ -1288,7 +1302,7 @@ final class MetalCropRenderer: @unchecked Sendable {
             cropBBox: SIMD4<Float>(0, 0, Float(dinoSize), Float(dinoSize)),
             outSize: SIMD2<Float>(Float(dinoSize), Float(dinoSize)),
             zNear: 0.01,
-            zFar: 10.0
+            zFar: Self.templateZFar(poseZ: poseCentered.columns.3.z, meshDiameter: mesh.diameter)
         )
         guard let rEnc = cmd.makeRenderCommandEncoder(descriptor: rp) else { return nil }
         rEnc.setRenderPipelineState(renderPipeline)

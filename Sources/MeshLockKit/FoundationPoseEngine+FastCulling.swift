@@ -30,11 +30,141 @@ extension FoundationPoseEngine {
         return guided + lead + other
     }
 
-    /// A smaller search needs particularly strong surface AND silhouette evidence.
-    /// No distance relaxation here. Ambiguous results go through the normal search.
-    static func passesUprightGate(_ c: RerankComponents, agreement: Int) -> Bool {
-        agreement >= 3 && c.validFraction >= 0.25 && c.inlierFraction >= 0.70
-            && c.violationFraction <= 0.10 && c.edgeScore >= 0.18
+    /// Calibrated early-exit gate for `.upright` mode with distance relaxation
+    /// aligned with `TrackerHandoff.evaluateGrade()`, OOD neural logit rejection,
+    /// and opposing-cluster separation. Ambiguous results fall back to Fast.
+    static func passesUprightGate(
+        _ c: RerankComponents,
+        agreement: Int,
+        score: Float? = nil,
+        opposingFusedMargin: Float? = nil
+    ) -> Bool {
+        guard agreement >= 3,
+              c.validFraction >= 0.25,
+              c.inlierFraction.isFinite,
+              c.violationFraction.isFinite,
+              c.edgeScore.isFinite else { return false }
+        if let score {
+            guard passesPrecisionNeuralGate(score) else { return false }
+        }
+        if let opposingFusedMargin {
+            guard !opposingFusedMargin.isNaN, opposingFusedMargin >= 0.5 else { return false }
+        }
+        let farRelax: Float = c.tz > 0.75 ? 0.08 : 0.0
+        let strongDepth = c.inlierFraction >= (0.70 - farRelax * 1.5)
+            && c.violationFraction <= (0.12 + farRelax)
+            && c.edgeScore >= 0.12
+        let balancedSurface = c.inlierFraction >= (0.62 - farRelax * 1.5)
+            && c.violationFraction <= (0.15 + farRelax)
+            && c.edgeScore >= 0.16
+        return strongDepth || balancedSurface
+    }
+
+    /// Margin between the winner's fused score and the strongest disagreeing pose cluster.
+    /// Returns `nil` when all refined hypotheses agree with the winner (no opposing cluster).
+    static func opposingClusterFusedMargin(
+        winner: Int,
+        poses: [simd_float4x4],
+        fused: [Float]
+    ) -> Float? {
+        guard poses.indices.contains(winner), fused.indices.contains(winner),
+              fused[winner].isFinite else { return .nan }
+        var opposingFused = -Float.infinity
+        var foundOpposing = false
+        for i in poses.indices where i < fused.count {
+            if !agrees(poses[i], with: poses[winner]) {
+                guard fused[i].isFinite else { return .nan }
+                opposingFused = max(opposingFused, fused[i])
+                foundOpposing = true
+            }
+        }
+        guard foundOpposing else { return nil }
+        return fused[winner] - opposingFused
+    }
+
+    /// Build a single B=16 upright shortlist from Stage-0 ranked poses:
+    /// - Up to 8 rotationally distinct yaws (>= 18° separation), always ensuring the
+    ///   180°-flipped yaw around the #1 yaw is included to test front/back symmetry.
+    /// - Remaining slots up to 16 filled with ±6° pitch/roll tilt probes around the
+    ///   top-2 yaws to handle realistic handheld/workbench gravity tilt.
+    static func uprightShortlist(_ ranked: [simd_float4x4]) -> [simd_float4x4] {
+        func isFinitePose(_ pose: simd_float4x4) -> Bool {
+            for c in 0..<4 {
+                for r in 0..<4 where !pose[c][r].isFinite { return false }
+            }
+            return true
+        }
+        let finite = ranked.filter(isFinitePose)
+        guard let lead = finite.first else { return [] }
+
+        let distinctCos = cos(18 * Float.pi / 180)
+        var yaws: [simd_float4x4] = [lead]
+        yaws.reserveCapacity(8)
+        for pose in finite.dropFirst() {
+            if yaws.count == 8 { break }
+            let duplicate = yaws.contains { rotationCosine($0, pose) > distinctCos }
+            if !duplicate {
+                yaws.append(pose)
+            }
+        }
+
+        // Explicitly challenge the #1 yaw with its 180° local-Z half turn (front/back symmetry).
+        let flippedLead = lead * localHalfTurns[2]
+        let flipCoverCos = cos(10 * Float.pi / 180)
+        let hasFlippedLead = yaws.contains { rotationCosine($0, flippedLead) > flipCoverCos }
+        if !hasFlippedLead {
+            let basePrefix = yaws.count < 8 ? yaws : Array(yaws.prefix(7))
+            let rankedFlip = finite
+                .filter { candidate in
+                    rotationCosine(candidate, flippedLead) > flipCoverCos
+                        && !basePrefix.contains { rotationCosine($0, candidate) > distinctCos }
+                }
+                .max { rotationCosine($0, flippedLead) < rotationCosine($1, flippedLead) }
+            let flipPose = rankedFlip ?? flippedLead
+            if yaws.count < 8 {
+                yaws.append(flipPose)
+            } else {
+                yaws[7] = flipPose
+            }
+        }
+
+        let tiltAxes: [(axis: SIMD3<Float>, degrees: Float)] = [
+            (SIMD3<Float>(1, 0, 0),  6),
+            (SIMD3<Float>(1, 0, 0), -6),
+            (SIMD3<Float>(0, 1, 0),  6),
+            (SIMD3<Float>(0, 1, 0), -6),
+        ]
+        func applyLocalTilt(_ pose: simd_float4x4, axis: SIMD3<Float>, degrees: Float) -> simd_float4x4 {
+            let q = simd_quatf(angle: degrees * Float.pi / 180, axis: simd_normalize(axis))
+            return pose * simd_float4x4(q)
+        }
+
+        var batch = yaws
+        batch.reserveCapacity(16)
+        for base in yaws.prefix(2) {
+            for probe in tiltAxes {
+                if batch.count == 16 { break }
+                batch.append(applyLocalTilt(base, axis: probe.axis, degrees: probe.degrees))
+            }
+            if batch.count == 16 { break }
+        }
+
+        if batch.count < 16 {
+            let diagonalTilts: [(axis: SIMD3<Float>, degrees: Float)] = [
+                (SIMD3<Float>(1,  1, 0),  6),
+                (SIMD3<Float>(1,  1, 0), -6),
+                (SIMD3<Float>(1, -1, 0),  6),
+                (SIMD3<Float>(1, -1, 0), -6),
+            ]
+            for base in yaws {
+                for probe in diagonalTilts {
+                    if batch.count == 16 { break }
+                    batch.append(applyLocalTilt(base, axis: probe.axis, degrees: probe.degrees))
+                }
+                if batch.count == 16 { break }
+            }
+        }
+        return batch
     }
 
     /// Reuse one tiled Stage 0 render pass per batch for all camera rolls of a view.
@@ -451,32 +581,72 @@ extension FoundationPoseEngine {
     }
 
     func registerUpright(
-        frame: GPUFrameSnapshot, ranked: [simd_float4x4], start: CFAbsoluteTime
+        frame: GPUFrameSnapshot,
+        ranked: [simd_float4x4],
+        start: CFAbsoluteTime,
+        applyEdgePolish: Bool = true
     ) throws -> RegistrationResult? {
-        // Refine six distinct yaws once using the existing tracking model.
-        let refined = try ranked.prefix(6).map { try refineSingleB1(frame: frame, poseCentered: $0) }
-        let components = try renderer.renderAndPackBatchFusedRerank(
-            mesh: mesh, frame: frame, posesCentered: refined,
-            cropRatio: scoreCropRatio, zInvalidThreshold: 0.1,
-            rerankPoses: refined, rerankCropRatio: scoreCropRatio
-        )
-        let quality = components.map { $0.depthScore + $0.edgeScore }
-        let top = quality.indices.sorted { quality[$0] > quality[$1] }.prefix(Self.uprightFinalists)
-        func eligible(_ i: Int) -> Bool {
-            Self.passesUprightGate(components[i], agreement: Self.supportCount(for: refined[i], among: refined))
-        }
-        guard top.contains(where: eligible) else { return nil }
+        let starts = Self.uprightShortlist(ranked)
+        guard starts.count == 16 else { return nil }
 
-        // Keep all three competitors for cross-attention, even if only one
-        // could pass the gate. Never promote a runner-up if the winner fails.
-        let finalists = top.map { refined[$0] }
-        let (scores, _) = try scorePosesBatched(frame: frame, poses: finalists)
-        guard scores.allSatisfy(\.isFinite) else { return nil }
+        // Single B=16 batch x 3 RefineNet iterations (~108 ms on ANE) + one batched
+        // ScoreFeature/ScoreCross + fused GPU rerank pass (~30 ms).
+        let refined = try refineBatchedB16(frame: frame, poses: starts, iterations: 3)
+        let (scores, components) = try scorePosesBatched(frame: frame, poses: refined, rerank: true)
+        guard scores.count == refined.count,
+              components.count == refined.count,
+              scores.allSatisfy(\.isFinite) else { return nil }
+
+        let fused = Self.rerankFuse(logits: scores, comps: components)
+        let best = Self.winnerIndex(fused)
+        let winner = refined[best]
+        let winComp = components[best]
+        let winScore = scores[best]
+        let opposingMargin = Self.opposingClusterFusedMargin(
+            winner: best, poses: refined, fused: fused
+        )
+
+        var support = refined
+        var agreement = Self.supportCount(for: winner, among: support)
+
+        // If consensus < 3 is the sole failing gate on an otherwise strong winner,
+        // run the bounded local basin-consensus probe before falling back to Fast.
+        if agreement < 3,
+           Self.passesUprightGate(
+               winComp, agreement: 3, score: winScore, opposingFusedMargin: opposingMargin
+           ) {
+            let probedAgreement = try probeLocalBasinConsensus(
+                frame: frame, winnerCentered: winner, initialAgreement: agreement
+            )
+            if probedAgreement > agreement {
+                support.append(contentsOf: repeatElement(winner, count: probedAgreement - agreement))
+                agreement = probedAgreement
+            }
+        }
+
+        guard Self.passesUprightGate(
+            winComp, agreement: agreement, score: winScore, opposingFusedMargin: opposingMargin
+        ) else { return nil }
+
         let result = registrationResult(
             frame: frame,
-            finalists: finalists, scores: scores, components: top.map { components[$0] },
-            support: refined, evaluated: ranked.count, seeds: 1, priors: 0, start: start
+            finalists: refined,
+            scores: scores,
+            components: components,
+            support: support,
+            evaluated: ranked.count,
+            seeds: 1,
+            priors: 0,
+            start: start,
+            selectedIndex: best,
+            acceptedFastShortlist: true,
+            applyEdgePolish: applyEdgePolish
         )
-        return Self.passesUprightGate(result.winnerComponents, agreement: result.agreeingHypotheses) ? result : nil
+        return Self.passesUprightGate(
+            result.winnerComponents,
+            agreement: result.agreeingHypotheses,
+            score: result.bestScore,
+            opposingFusedMargin: opposingMargin
+        ) ? result : nil
     }
 }

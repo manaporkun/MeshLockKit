@@ -952,13 +952,72 @@ static void test_lock_grade(void) {
     q = good_quality();
     q.free_space_violation_fraction = 0.5f;
     CHECK(mlk_evaluate_lock_grade(&q) == MLK_LOCK_REJECTED);
-    /* Near-zero inliers + negative logit -> reject. */
+    /* Near-zero inliers (< 0.16) hard-reject unconditionally when depth
+     * coverage >= 0.20, regardless of ScoreNet logit sign. */
     q = good_quality();
     q.visible_inlier_fraction = 0.05f;
     CHECK(mlk_evaluate_lock_grade(&q) == MLK_LOCK_REJECTED);
-    /* ...but with a non-negative logit it only drops to marginal. */
     q.scorenet_logit = 1.0f;
+    CHECK(mlk_evaluate_lock_grade(&q) == MLK_LOCK_REJECTED);
+    q.scorenet_logit = 40.0f;
+    CHECK(mlk_evaluate_lock_grade(&q) == MLK_LOCK_REJECTED);
+    /* OOD positive ScoreNet logit (> 6.0) + failed Ready physics -> reject. */
+    q = good_quality();
+    q.scorenet_logit = 45.56f;
+    q.visible_inlier_fraction = 0.24f;
+    q.free_space_violation_fraction = 0.07f;
+    q.visible_edge_score = 0.07f;
+    CHECK(mlk_evaluate_lock_grade(&q) == MLK_LOCK_REJECTED);
+    q = good_quality();
+    q.scorenet_logit = 25.0f;
+    q.visible_inlier_fraction = 0.50f;
+    CHECK(mlk_evaluate_lock_grade(&q) == MLK_LOCK_REJECTED);
+    q = good_quality();
+    q.scorenet_logit = 25.0f;
+    q.free_space_violation_fraction = 0.18f;
+    CHECK(mlk_evaluate_lock_grade(&q) == MLK_LOCK_REJECTED);
+    q = good_quality();
+    q.scorenet_logit = 25.0f;
+    q.visible_edge_score = 0.10f;
+    CHECK(mlk_evaluate_lock_grade(&q) == MLK_LOCK_REJECTED);
+    /* OOD logit with strong inlier/edge and borderline violation (0.165 <= 0.17)
+     * stays marginal (matches Swift borderlineViolationSlack contract). */
+    q = good_quality();
+    q.scorenet_logit = 25.0f;
+    q.visible_inlier_fraction = 0.70f;
+    q.free_space_violation_fraction = 0.165f;
+    q.visible_edge_score = 0.30f;
     CHECK(mlk_evaluate_lock_grade(&q) == MLK_LOCK_MARGINAL);
+    /* Multi-cue weak geometry (low inlier + weak edge / moderate viol / positive logit). */
+    q = good_quality();
+    q.scorenet_logit = -5.0f;
+    q.visible_inlier_fraction = 0.30f;
+    q.visible_edge_score = 0.08f;
+    CHECK(mlk_evaluate_lock_grade(&q) == MLK_LOCK_REJECTED);
+    q = good_quality();
+    q.scorenet_logit = -5.0f;
+    q.visible_inlier_fraction = 0.30f;
+    q.free_space_violation_fraction = 0.22f;
+    CHECK(mlk_evaluate_lock_grade(&q) == MLK_LOCK_REJECTED);
+    /* Positive neural mismatch + sub-marginal near inlier (< 0.45) -> reject;
+     * far relaxed (>= 0.37) with decent edge/viol remains marginal. */
+    q = good_quality();
+    q.scorenet_logit = 2.53f;
+    q.visible_inlier_fraction = 0.44f;
+    q.free_space_violation_fraction = 0.02f;
+    q.visible_edge_score = 0.20f;
+    q.distance_meters = 0.60f;
+    CHECK(mlk_evaluate_lock_grade(&q) == MLK_LOCK_REJECTED);
+    q.distance_meters = 1.20f;
+    q.visible_inlier_fraction = 0.40f;
+    CHECK(mlk_evaluate_lock_grade(&q) == MLK_LOCK_MARGINAL);
+    /* Real iPad Pro true positive profiles remain TRACKER_READY. */
+    q = good_quality();
+    q.scorenet_logit = -12.66f;
+    q.visible_inlier_fraction = 0.654f;
+    q.free_space_violation_fraction = 0.07f;
+    q.visible_edge_score = 0.284f;
+    CHECK(mlk_evaluate_lock_grade(&q) == MLK_LOCK_TRACKER_READY);
     /* Weak edges despite strong inlier support -> marginal. */
     q = good_quality();
     q.visible_edge_score = 0.0f;

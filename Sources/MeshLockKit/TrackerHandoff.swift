@@ -57,12 +57,40 @@ public struct LockQualityMetrics: Codable, Equatable, Sendable {
         let minReadyEdge: Float = 0.12
 
         // Hard reject: CAD claims solid geometry where LiDAR clearly sees empty space behind it,
-        // or almost zero LiDAR points support the visible CAD surface.
+        // almost zero LiDAR points support the visible CAD surface, or OOD/weak multi-cue
+        // mismatches indicate a wrong CAD or broken pose.
         if validDepthFraction >= 0.20 {
             if freeSpaceViolationFraction > maxRejectViol {
                 return .rejected
             }
-            if visibleInlierFraction < 0.16 && scoreNetLogit < 0.0 {
+            if visibleInlierFraction < 0.16 {
+                return .rejected
+            }
+            // OOD positive ScoreNet mismatch (> 6.0) combined with any failed Ready physics gate
+            // (beyond the narrow 1% borderline violation slack) must be rejected, never Check Fit.
+            if scoreNetLogit > Self.borderlineMaxNeuralLogit
+                && (visibleInlierFraction < 0.55
+                    || freeSpaceViolationFraction > maxReadyViol + Self.borderlineViolationSlack
+                    || visibleEdgeScore < minReadyEdge) {
+                return .rejected
+            }
+            // Multi-cue weak geometry: low LiDAR inliers paired with weak silhouette edges,
+            // elevated free-space violation, or non-negative neural mismatch.
+            if visibleInlierFraction < 0.38
+                && (visibleEdgeScore < 0.10
+                    || freeSpaceViolationFraction > 0.20 + farRelax
+                    || scoreNetLogit > 0.0) {
+                return .rejected
+            }
+            // Positive neural mismatch combined with clearly weak surface support (< 0.45 near,
+            // < 0.37 far) indicates a wrong-CAD partial surface overlap.
+            if visibleInlierFraction < (0.45 - farRelax) && scoreNetLogit > 0.0 {
+                return .rejected
+            }
+            // Zero-consensus weak fit when finalist agreement is available.
+            if let agree = agreeingHypotheses, agree <= 1,
+               visibleInlierFraction < 0.45,
+               (visibleEdgeScore < minReadyEdge || scoreNetLogit > 0.0) {
                 return .rejected
             }
         }
@@ -125,6 +153,7 @@ public struct LockQualityMetrics: Codable, Equatable, Sendable {
         let minReadyEdge: Float = 0.12
 
         var reasons: [String] = []
+        let hasDepthForReject = validDepthFraction >= 0.20
         if !(validDepthFraction >= 0.15) {
             reasons.append(String(format: "valid_depth %.2f<0.15", validDepthFraction))
         }
@@ -134,14 +163,34 @@ public struct LockQualityMetrics: Codable, Equatable, Sendable {
                     && !borderlineViolationReady(maxReadyViol: maxReadyViol, minReadyInlier: minReadyInlier) {
             reasons.append(String(format: "viol %.2f>%.2f", freeSpaceViolationFraction, maxReadyViol))
         }
-        if visibleInlierFraction < minReadyInlier {
+        if hasDepthForReject && visibleInlierFraction < 0.16 {
+            reasons.append(String(format: "inlier %.2f<0.16(reject)", visibleInlierFraction))
+        } else if visibleInlierFraction < minReadyInlier {
             reasons.append(String(format: "inlier %.2f<%.2f", visibleInlierFraction, minReadyInlier))
         }
         if visibleEdgeScore < minReadyEdge {
             reasons.append(String(format: "edge %.2f<%.2f", visibleEdgeScore, minReadyEdge))
         }
+        if hasDepthForReject && scoreNetLogit > Self.borderlineMaxNeuralLogit
+            && (visibleInlierFraction < 0.55
+                || freeSpaceViolationFraction > maxReadyViol + Self.borderlineViolationSlack
+                || visibleEdgeScore < minReadyEdge) {
+            reasons.append(String(format: "ood_logit %.1f>%.1f(reject)", scoreNetLogit, Self.borderlineMaxNeuralLogit))
+        } else if hasDepthForReject
+                    && ((visibleInlierFraction < 0.38
+                         && (visibleEdgeScore < 0.10
+                             || freeSpaceViolationFraction > 0.20 + farRelax
+                             || scoreNetLogit > 0.0))
+                        || (visibleInlierFraction < (0.45 - farRelax) && scoreNetLogit > 0.0)) {
+            reasons.append(String(format: "weak_geom inl=%.2f logit=%.1f(reject)", visibleInlierFraction, scoreNetLogit))
+        }
         if let agree = agreeingHypotheses, agree < 3 {
-            reasons.append("fit \(agree)<3")
+            if hasDepthForReject && agree <= 1 && visibleInlierFraction < 0.45
+                && (visibleEdgeScore < minReadyEdge || scoreNetLogit > 0.0) {
+                reasons.append("fit \(agree)<=1(reject)")
+            } else {
+                reasons.append("fit \(agree)<3")
+            }
         }
         let burstStable = (burstTotalFrames == 0)
             || (burstAcceptedFrames >= 2 && burstMaxJitterMm <= 16.0)

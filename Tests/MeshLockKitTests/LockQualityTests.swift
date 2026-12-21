@@ -372,4 +372,80 @@ final class LockQualityTests: XCTestCase {
             .marginal
         )
     }
+
+    func testWrongCADAndCatastrophicMismatchProfilesAreRejected() {
+        // Unconditional low-inlier reject (< 0.16) even when ScoreNet logit is non-negative / OOD.
+        XCTAssertEqual(
+            metrics(score: 1.0, inlier: 0.05, violation: 0.02, edge: 0.40, agreement: 4).evaluateGrade(),
+            .rejected
+        )
+        XCTAssertEqual(
+            metrics(score: 12.0, inlier: 0.01, violation: 0.07, edge: 0.05, distance: 1.91, agreement: 1).evaluateGrade(),
+            .rejected
+        )
+
+        // Empirical wrong-CAD false-positive profiles from SyntheticRepro Suite 2 must all reject.
+        let wrongCADCases: [LockQualityMetrics] = [
+            metrics(score: 45.56, inlier: 0.24, violation: 0.07, edge: 0.07, distance: 0.50, agreement: 1),
+            metrics(score: 38.81, inlier: 0.25, violation: 0.06, edge: 0.06, distance: 0.50, agreement: 1),
+            metrics(score: 43.69, inlier: 0.33, violation: 0.09, edge: 0.04, distance: 0.75, agreement: 1),
+            metrics(score: 37.97, inlier: 0.24, violation: 0.03, edge: 0.03, distance: 0.75, agreement: 1),
+            metrics(score: 40.62, inlier: 0.28, violation: 0.02, edge: 0.14, distance: 0.60, agreement: 1),
+            metrics(score: 2.53, inlier: 0.44, violation: 0.02, edge: 0.20, distance: 0.60, agreement: 3),
+            metrics(score: 8.45, inlier: 0.23, violation: 0.02, edge: 0.11, distance: 0.60, agreement: 1),
+        ]
+        for wrong in wrongCADCases {
+            XCTAssertEqual(wrong.evaluateGrade(), .rejected, "Expected .rejected for \(wrong.compactSummary), logit=\(wrong.scoreNetLogit)")
+            XCTAssertTrue(
+                wrong.diagnosticReasons.contains(where: { $0.contains("(reject)") }),
+                "Expected rejection diagnostic tag for \(wrong.compactSummary), got \(wrong.diagnosticReasons)"
+            )
+        }
+
+        // OOD positive ScoreNet logit (> 6.0) + failed Ready physics (beyond borderline slack) rejects.
+        XCTAssertEqual(
+            metrics(score: 15.0, inlier: 0.50, violation: 0.05, edge: 0.30, agreement: 4).evaluateGrade(),
+            .rejected
+        )
+        XCTAssertEqual(
+            metrics(score: 15.0, inlier: 0.75, violation: 0.18, edge: 0.30, agreement: 4).evaluateGrade(),
+            .rejected
+        )
+        XCTAssertEqual(
+            metrics(score: 15.0, inlier: 0.75, violation: 0.05, edge: 0.10, agreement: 4).evaluateGrade(),
+            .rejected
+        )
+
+        // Multi-cue weak geometry rejects even with negative logit.
+        XCTAssertEqual(
+            metrics(score: -5.0, inlier: 0.30, violation: 0.05, edge: 0.08, agreement: 4).evaluateGrade(),
+            .rejected
+        )
+        XCTAssertEqual(
+            metrics(score: -5.0, inlier: 0.30, violation: 0.22, edge: 0.25, agreement: 4).evaluateGrade(),
+            .rejected
+        )
+
+        // Zero-consensus weak fit rejects when finalist agreement <= 1.
+        XCTAssertEqual(
+            metrics(score: -5.0, inlier: 0.42, violation: 0.05, edge: 0.11, agreement: 1).evaluateGrade(),
+            .rejected
+        )
+        // Same metrics with strong consensus stay marginal (not rejected).
+        XCTAssertEqual(
+            metrics(score: -5.0, inlier: 0.42, violation: 0.05, edge: 0.11, agreement: 4).evaluateGrade(),
+            .marginal
+        )
+
+        // Real iPad Pro sessions and legitimate distant Check Fit poses suffer zero regressions.
+        let ipad01 = metrics(score: -39.0, inlier: 0.80, violation: 0.06, edge: 0.22, distance: 0.55, agreement: 8)
+        let ipad02 = metrics(score: -12.66, inlier: 0.654, violation: 0.07, edge: 0.284, distance: 0.65, agreement: 4)
+        XCTAssertEqual(ipad01.evaluateGrade(), .trackerReady)
+        XCTAssertTrue(ipad01.diagnosticReasons.isEmpty)
+        XCTAssertEqual(ipad02.evaluateGrade(), .trackerReady)
+        XCTAssertTrue(ipad02.diagnosticReasons.isEmpty)
+
+        let distantPartialFit = metrics(score: -20.0, inlier: 0.40, violation: 0.20, edge: 0.22, distance: 2.39, agreement: 4)
+        XCTAssertEqual(distantPartialFit.evaluateGrade(), .marginal)
+    }
 }

@@ -232,11 +232,119 @@ final class DINOv2CadDetector: @unchecked Sendable {
         return 1.0
     }
 
-    /// Ultra-fast (~3.5 ms) single-pass contrastive DINOv2 presence check for hands-free Auto-Lock.
-    /// Returns the peak contrastive CAD similarity over patches with valid LiDAR depth
-    /// (`0.08m..maxLiDARDetectionDepth(objectDiameter)`),
-    /// modulated by soft centre-of-frame and working-distance priors (both 1.0 for normal
-    /// centred handheld framing, so the calibrated threshold is unchanged there).
+    /// Scene-relative contrast multiplier for `quickPresenceCheck`: damps flat background/clutter
+    /// scenes whose peak barely rises above the median valid patch, while leaving true CAD peaks
+    /// (`excess >= 0.14`) and frame-filling close-up views (`projectedDiameterFraction >= 0.90`)
+    /// completely untouched (`1.0`).
+    static func presenceContrastWeight(
+        rawPeak: Float,
+        medianValidScore: Float,
+        projectedDiameterFraction: Float
+    ) -> Float {
+        guard rawPeak.isFinite, medianValidScore.isFinite else { return 1.0 }
+        if projectedDiameterFraction.isFinite && projectedDiameterFraction >= 0.90 {
+            return 1.0
+        }
+        let excess = max(0, rawPeak - medianValidScore)
+        let fullExcess: Float = 0.14
+        let floorWeight: Float = 0.45
+        let t = min(max(excess / fullExcess, 0), 1)
+        let raw = floorWeight + (1.0 - floorWeight) * t
+        if projectedDiameterFraction.isFinite && projectedDiameterFraction > 0.75 {
+            let blend = (projectedDiameterFraction - 0.75) / 0.15
+            return raw + (1.0 - raw) * blend
+        }
+        return raw
+    }
+
+    /// Spatial cluster + viewpoint-voting concentration multiplier for `quickPresenceCheck`.
+    /// Real matching CADs form multi-patch hot components whose patches consistently vote for a
+    /// narrow set of CAD viewpoints; wrong CADs and clutter produce isolated spikes or scattered
+    /// votes across unrelated viewpoints.
+    static func presenceViewCoherenceWeight(
+        top3VoteShare: Float,
+        activeViewCount: Int,
+        componentPatchCount: Int,
+        projectedDiameterFraction: Float
+    ) -> Float {
+        let clusterWeight: Float
+        if projectedDiameterFraction.isFinite && projectedDiameterFraction < 0.14 {
+            clusterWeight = 1.0
+        } else if componentPatchCount <= 1 {
+            clusterWeight = 0.55
+        } else if componentPatchCount == 2 {
+            clusterWeight = 0.78
+        } else {
+            clusterWeight = 1.0
+        }
+
+        guard activeViewCount >= 8, top3VoteShare.isFinite else { return clusterWeight }
+        let uniformShare = min(0.25, 3.0 / Float(activeViewCount))
+        let low = uniformShare + 0.03
+        let high = max(low + 0.14, 0.30)
+        let t = min(max((top3VoteShare - low) / (high - low), 0), 1)
+        let viewWeight: Float = 0.62 + 0.38 * t
+        return clusterWeight * viewWeight
+    }
+
+    /// Global CLS appearance multiplier for `quickPresenceCheck` on unclipped mid-range views.
+    /// Leaves tiny distant objects (`< 0.25`, background-dominated) and close-up/partial views
+    /// (`>= 0.85`) untouched (`1.0`), while damping low-CLS wrong-CAD / empty-bench frames.
+    static func presenceGlobalClsWeight(
+        globalClsSimilarity: Float,
+        projectedDiameterFraction: Float
+    ) -> Float {
+        guard globalClsSimilarity.isFinite, globalClsSimilarity > -0.99,
+              projectedDiameterFraction.isFinite else { return 1.0 }
+        if projectedDiameterFraction < 0.25 || projectedDiameterFraction >= 0.85 {
+            return 1.0
+        }
+        let low: Float = 0.10
+        let high: Float = 0.26
+        let floorWeight: Float = 0.55
+        let t = min(max((globalClsSimilarity - low) / (high - low), 0), 1)
+        var w = floorWeight + (1.0 - floorWeight) * t
+        if projectedDiameterFraction < 0.32 {
+            let alpha = (projectedDiameterFraction - 0.25) / 0.07
+            w = 1.0 - alpha * (1.0 - w)
+        } else if projectedDiameterFraction > 0.75 {
+            let alpha = (0.85 - projectedDiameterFraction) / 0.10
+            w = 1.0 - alpha * (1.0 - w)
+        }
+        return w
+    }
+
+    /// Unclipped LiDAR hot-cluster 3D extent sanity multiplier for `quickPresenceCheck`.
+    /// Only damps gross physical-size mismatches (`< 0.32x` or `> 2.00x` `objectDiameter`)
+    /// when the hot cluster is well inside the frame and not a close-up view.
+    static func presenceExtentWeight(
+        observedExtentMeters: Float?,
+        objectDiameter: Float,
+        touchesFrameBorder: Bool,
+        projectedDiameterFraction: Float
+    ) -> Float {
+        guard !touchesFrameBorder,
+              projectedDiameterFraction.isFinite, projectedDiameterFraction < 0.85,
+              let extent = observedExtentMeters,
+              extent.isFinite, extent > 0,
+              objectDiameter.isFinite, objectDiameter > 0 else { return 1.0 }
+        let ratio = extent / objectDiameter
+        if ratio < 0.32 {
+            let t = min(max(ratio / 0.32, 0), 1)
+            return 0.55 + 0.45 * t
+        }
+        if ratio > 2.00 {
+            let excess = min(max((ratio - 2.00) / 1.50, 0), 1)
+            return 1.0 - 0.40 * excess
+        }
+        return 1.0
+    }
+
+    /// Ultra-fast (~3.8 ms, zero extra CoreML calls) single-pass contrastive DINOv2 presence check
+    /// for hands-free Auto-Lock. Combines the peak contrastive CAD similarity over valid-LiDAR
+    /// patches with soft centre/distance priors plus scene-relative contrast, hot-cluster &
+    /// viewpoint-voting coherence, unclipped global CLS similarity, and unclipped LiDAR extent
+    /// sanity — all reused from the single `scoreContrastiveHeatmap` forward pass.
     func quickPresenceCheck(
         gpuFrame: GPUFrameSnapshot,
         depthBuffer: CVPixelBuffer,
@@ -266,26 +374,31 @@ final class DINOv2CadDetector: @unchecked Sendable {
             frameWidth: gpuFrame.obsWidth,
             frameHeight: gpuFrame.obsHeight
         )
-        guard let heatmap = try scoreContrastiveHeatmap(
+        guard let result = try scoreContrastiveHeatmap(
             gpuFrame: gpuFrame,
             renderer: renderer,
             rotation90CW: rotation90CW,
             cropRectDisplay: SIMD4<Float>(0, 0, 1, 1),
             closeUpPatchWeights: closeUpWeights
-        )?.scores else { return 0 }
+        ) else { return 0 }
 
+        let heatmap = result.scores
+        var validScores: [Float] = []
+        validScores.reserveCapacity(patchCount)
         var best: Float = -1.0
+        var bestIdx = -1
+        var bestZ: Float = 0
+
         for pIdx in 0..<patchCount {
             let v = heatmap[pIdx]
             if v <= -0.5 { continue }
+            guard summaries.valid[pIdx] else { continue }
+            let z = summaries.depthMeters[pIdx]
+            guard z.isFinite && z > 0.08 && z < maxDepth else { continue }
+            validScores.append(v)
             let py = pIdx / gridDim, px = pIdx % gridDim
             let nx = (Float(px) + 0.5) / Float(gridDim)
             let ny = (Float(py) + 0.5) / Float(gridDim)
-            let (suN, svN) = Self.displayToSensorUV(nx, ny, rotation90CW: rotation90CW)
-            let su = Int(min(max(suN * Float(dW - 1), 0), Float(dW - 1)))
-            let sv = Int(min(max(svN * Float(dH - 1), 0), Float(dH - 1)))
-            let z = dPtr[sv * dStride + su]
-            guard z.isFinite && z > 0.08 && z < maxDepth else { continue }
             let weighted = v
                 * Self.centerPriorWeight(normalizedX: nx, normalizedY: ny)
                 * Self.workingDistancePriorWeight(
@@ -295,9 +408,144 @@ final class DINOv2CadDetector: @unchecked Sendable {
                     frameWidth: gpuFrame.obsWidth,
                     frameHeight: gpuFrame.obsHeight
                 )
-            if weighted > best { best = weighted }
+            if weighted > best {
+                best = weighted
+                bestIdx = pIdx
+                bestZ = z
+            }
         }
-        return best > -0.5 ? max(0, best) : 0
+        guard bestIdx >= 0, best > 0, !validScores.isEmpty else { return 0 }
+
+        let rawPeak = heatmap[bestIdx]
+        let medValid = DepthSelection.sample(&validScores, at: validScores.count / 2)
+        let bestProjFrac = Self.projectedDiameterFraction(
+            objectDiameter: objectDiameter,
+            focalPx: focalPx,
+            depthMeters: bestZ,
+            frameWidth: gpuFrame.obsWidth,
+            frameHeight: gpuFrame.obsHeight
+        )
+
+        // 8-connected hot component around bestIdx over valid-depth patches.
+        let excess = max(rawPeak - medValid, 0.02)
+        let hotThresh = medValid + 0.55 * excess
+        var visited = [Bool](repeating: false, count: patchCount)
+        var queue: [Int] = [bestIdx]
+        visited[bestIdx] = true
+        var comp: [Int] = []
+        comp.reserveCapacity(32)
+        var qHead = 0
+        while qHead < queue.count {
+            let cur = queue[qHead]
+            qHead += 1
+            comp.append(cur)
+            let cy = cur / gridDim, cx = cur % gridDim
+            for dy in -1...1 {
+                for dx in -1...1 where !(dx == 0 && dy == 0) {
+                    let ny = cy + dy, nx = cx + dx
+                    if nx >= 0 && nx < gridDim && ny >= 0 && ny < gridDim {
+                        let ni = ny * gridDim + nx
+                        if !visited[ni] && summaries.valid[ni] && heatmap[ni] >= hotThresh {
+                            visited[ni] = true
+                            queue.append(ni)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1. Scene-relative contrast.
+        let wContrast = Self.presenceContrastWeight(
+            rawPeak: rawPeak,
+            medianValidScore: medValid,
+            projectedDiameterFraction: bestProjFrac
+        )
+
+        // 2. Cluster size & viewpoint-voting concentration (reusing fgSim).
+        let coreThresh = medValid + 0.70 * excess
+        let corePatches = comp.filter { heatmap[$0] >= coreThresh }
+        let votePatches = corePatches.count >= 3 ? corePatches : comp
+        let votes = computeViewpointVotes(
+            fgSim: result.fgSim,
+            closeUpFgSim: result.closeUpFgSim,
+            closeUpPatchWeights: closeUpWeights,
+            hotPatches: votePatches
+        )
+        var top3Share: Float = 1.0
+        var totalVotes: Float = 0
+        var v1: Float = 0, v2: Float = 0, v3: Float = 0
+        for v in votes where v > 0 {
+            totalVotes += v
+            if v > v1 { v3 = v2; v2 = v1; v1 = v }
+            else if v > v2 { v3 = v2; v2 = v }
+            else if v > v3 { v3 = v }
+        }
+        if totalVotes > 1e-6 {
+            top3Share = (v1 + v2 + v3) / totalVotes
+        }
+        let closeUpActive = (result.closeUpFgSim != nil) && votePatches.contains(where: { closeUpWeights[$0] > 0 })
+        let standardViewCount = isCloseUpTemplateView.isEmpty
+            ? templateRotations.count
+            : isCloseUpTemplateView.filter { !$0 }.count
+        let activeViewCount = closeUpActive ? templateRotations.count : max(standardViewCount, 1)
+        let wCoherence = Self.presenceViewCoherenceWeight(
+            top3VoteShare: top3Share,
+            activeViewCount: activeViewCount,
+            componentPatchCount: comp.count,
+            projectedDiameterFraction: bestProjFrac
+        )
+
+        // 3. Global CLS appearance similarity (reusing clsToken).
+        let clsSim = maximumGlobalClsSimilarity(
+            for: result.clsToken,
+            includeCloseUp: bestProjFrac >= 0.80
+        )
+        let wCls = Self.presenceGlobalClsWeight(
+            globalClsSimilarity: clsSim,
+            projectedDiameterFraction: bestProjFrac
+        )
+
+        // 4. Unclipped LiDAR hot-cluster 3D extent sanity.
+        var touchesBorder = false
+        var minPt = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+        var maxPt = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
+        var inDepthBand = 0
+        let depthTol = max(0.10, objectDiameter * 0.75)
+        let fx = max(gpuFrame.K[0][0], 1)
+        let fy = max(gpuFrame.K[1][1], 1)
+        let cx = gpuFrame.K[2][0]
+        let cy = gpuFrame.K[2][1]
+        for pIdx in comp {
+            let py = pIdx / gridDim, px = pIdx % gridDim
+            if px == 0 || px == gridDim - 1 || py == 0 || py == gridDim - 1 {
+                touchesBorder = true
+            }
+            let z = summaries.depthMeters[pIdx]
+            guard z.isFinite, z > 0.08, abs(z - bestZ) <= depthTol else { continue }
+            let nx = (Float(px) + 0.5) / Float(gridDim)
+            let ny = (Float(py) + 0.5) / Float(gridDim)
+            let (suN, svN) = Self.displayToSensorUV(nx, ny, rotation90CW: rotation90CW)
+            let u = suN * Float(gpuFrame.obsWidth - 1)
+            let v = svN * Float(gpuFrame.obsHeight - 1)
+            let pt = SIMD3<Float>((u - cx) * z / fx, (v - cy) * z / fy, z)
+            minPt = simd_min(minPt, pt)
+            maxPt = simd_max(maxPt, pt)
+            inDepthBand += 1
+        }
+        var obsExtent: Float? = nil
+        if inDepthBand >= 2 && !touchesBorder {
+            let patchSpanM = bestZ * Float(min(gpuFrame.obsWidth, gpuFrame.obsHeight))
+                / (Float(gridDim) * max(focalPx, 1))
+            obsExtent = simd_length(maxPt - minPt) + patchSpanM
+        }
+        let wExtent = Self.presenceExtentWeight(
+            observedExtentMeters: obsExtent,
+            objectDiameter: objectDiameter,
+            touchesFrameBorder: touchesBorder,
+            projectedDiameterFraction: bestProjFrac
+        )
+
+        return max(0, best * wContrast * wCoherence * wCls * wExtent)
     }
 
     // MARK: - UV Rotation Helpers

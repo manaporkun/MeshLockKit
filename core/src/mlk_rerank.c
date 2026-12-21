@@ -250,7 +250,29 @@ mlk_lock_grade mlk_evaluate_lock_grade(const mlk_lock_quality *q) {
         if (q->free_space_violation_fraction > max_reject_viol) {
             return MLK_LOCK_REJECTED;
         }
-        if (q->visible_inlier_fraction < 0.16f && q->scorenet_logit < 0.0f) {
+        if (q->visible_inlier_fraction < 0.16f) {
+            return MLK_LOCK_REJECTED;
+        }
+        /* OOD positive ScoreNet mismatch (> 6.0) paired with any failed Ready
+         * physics gate (beyond the 1% borderline violation slack). */
+        if (q->scorenet_logit > 6.0f &&
+            (q->visible_inlier_fraction < 0.55f ||
+             q->free_space_violation_fraction > max_ready_viol + 0.010f ||
+             q->visible_edge_score < min_ready_edge)) {
+            return MLK_LOCK_REJECTED;
+        }
+        /* Multi-cue weak geometry: low LiDAR inliers paired with weak edges,
+         * elevated free-space violation, or non-negative neural score. */
+        if (q->visible_inlier_fraction < 0.38f &&
+            (q->visible_edge_score < 0.10f ||
+             q->free_space_violation_fraction > 0.20f + far_relax ||
+             q->scorenet_logit > 0.0f)) {
+            return MLK_LOCK_REJECTED;
+        }
+        /* Positive neural mismatch with sub-marginal surface support (< 0.45 near,
+         * < 0.37 far) indicates a wrong-CAD partial surface overlap. */
+        if (q->visible_inlier_fraction < (0.45f - far_relax) &&
+            q->scorenet_logit > 0.0f) {
             return MLK_LOCK_REJECTED;
         }
     }

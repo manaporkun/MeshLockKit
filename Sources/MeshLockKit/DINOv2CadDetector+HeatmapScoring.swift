@@ -17,7 +17,7 @@ extension DINOv2CadDetector {
         let hintedDisplayUV: (Float, Float)?
     }
 
-    private func maximumGlobalClsSimilarity(
+    func maximumGlobalClsSimilarity(
         for query: [Float],
         includeCloseUp: Bool = false
     ) -> Float {
@@ -462,9 +462,10 @@ extension DINOv2CadDetector {
                     let displayWidthSensor = (rotation90CW == 1 || rotation90CW == 3) ? Float(gpuFrame.obsHeight) : Float(gpuFrame.obsWidth)
                     let displayFocal = (rotation90CW == 1 || rotation90CW == 3) ? K[1][1] : K[0][0]
                     let projFrac = (displayFocal * objectDiameter / max(estZ, 0.1)) / max(displayWidthSensor, 1.0)
-                    // A full-frame CLS embedding is useful only when the target occupies a
-                    // substantial fraction of the view; otherwise the background dominates it.
-                    if projFrac >= 0.35 {
+                    // A full-frame CLS embedding is useful whenever the target occupies a
+                    // substantial fraction of the view (>= 0.30); smaller targets run a
+                    // zoomed Pass 2 below, closing the former [0.30, 0.35) dead zone.
+                    if projFrac >= 0.30 {
                         let includeCloseUp = Self.closeUpRingWeight(projectedDiameterFraction: projFrac) > 0
                         globalClsSimilarity = maximumGlobalClsSimilarity(
                             for: pass1.clsToken, includeCloseUp: includeCloseUp

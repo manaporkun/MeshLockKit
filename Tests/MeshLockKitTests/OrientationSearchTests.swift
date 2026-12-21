@@ -179,22 +179,360 @@ final class OrientationSearchTests: XCTestCase {
     }
 
     func testEarlyExitRequiresAllEvidence() {
-        let fit = RerankComponents(
-            depthScore: 0.8, edgeScore: 0.25, inlierFraction: 0.90,
-            violationFraction: 0.03, validFraction: 0.8, tz: 0.9
+        // Near range (tz <= 0.75 m, farRelax = 0.0):
+        // Strong-depth branch (inlier >= 0.70, viol <= 0.12, edge >= 0.12)
+        // OR balanced-surface branch (inlier >= 0.62, viol <= 0.15, edge >= 0.16).
+        let nearStrongDepth = RerankComponents(
+            depthScore: 0.88, edgeScore: 0.13, inlierFraction: 0.90,
+            violationFraction: 0.01, validFraction: 0.80, tz: 0.55
         )
-        XCTAssertTrue(FoundationPoseEngine.passesUprightGate(fit, agreement: 3))
-        XCTAssertFalse(FoundationPoseEngine.passesUprightGate(fit, agreement: 2))
-        for (field, value) in [
-            (\RerankComponents.edgeScore, Float(0.17)),
-            (\RerankComponents.inlierFraction, 0.69),
-            (\RerankComponents.violationFraction, 0.11),
-            (\RerankComponents.validFraction, 0.24),
-        ] {
-            var weak = fit
-            weak[keyPath: field] = value
-            XCTAssertFalse(FoundationPoseEngine.passesUprightGate(weak, agreement: 6))
+        XCTAssertTrue(FoundationPoseEngine.passesUprightGate(nearStrongDepth, agreement: 3))
+        XCTAssertTrue(FoundationPoseEngine.passesUprightGate(nearStrongDepth, agreement: 3, score: -12.0, opposingFusedMargin: 0.6))
+        XCTAssertFalse(FoundationPoseEngine.passesUprightGate(nearStrongDepth, agreement: 2))
+
+        // Below edge floor 0.12 fails even with strong depth.
+        var tooLowEdge = nearStrongDepth
+        tooLowEdge.edgeScore = 0.119
+        XCTAssertFalse(FoundationPoseEngine.passesUprightGate(tooLowEdge, agreement: 6))
+
+        // Balanced-surface branch accepts inlier >= 0.62 & viol <= 0.15 when edge >= 0.16,
+        // and rejects when edge drops below 0.16.
+        let nearBalanced = RerankComponents(
+            depthScore: 0.42, edgeScore: 0.16, inlierFraction: 0.63,
+            violationFraction: 0.14, validFraction: 0.60, tz: 0.55
+        )
+        XCTAssertTrue(FoundationPoseEngine.passesUprightGate(nearBalanced, agreement: 3))
+        var weakBalancedEdge = nearBalanced
+        weakBalancedEdge.edgeScore = 0.15
+        XCTAssertFalse(FoundationPoseEngine.passesUprightGate(weakBalancedEdge, agreement: 6))
+        var weakBalancedInlier = nearBalanced
+        weakBalancedInlier.inlierFraction = 0.61
+        XCTAssertFalse(FoundationPoseEngine.passesUprightGate(weakBalancedInlier, agreement: 6))
+        var weakBalancedViol = nearBalanced
+        weakBalancedViol.violationFraction = 0.16
+        XCTAssertFalse(FoundationPoseEngine.passesUprightGate(weakBalancedViol, agreement: 6))
+
+        // Valid depth floor (0.25) always enforced.
+        var sparseDepth = nearStrongDepth
+        sparseDepth.validFraction = 0.24
+        XCTAssertFalse(FoundationPoseEngine.passesUprightGate(sparseDepth, agreement: 6))
+
+        // Far range (tz > 0.75 m, farRelax = 0.08):
+        // Strong-depth relaxes to inlier >= 0.58, viol <= 0.20, edge >= 0.12;
+        // balanced-surface relaxes to inlier >= 0.50, viol <= 0.23, edge >= 0.16.
+        let farStrongDepth = RerankComponents(
+            depthScore: 0.30, edgeScore: 0.12, inlierFraction: 0.59,
+            violationFraction: 0.19, validFraction: 0.60, tz: 0.90
+        )
+        XCTAssertTrue(FoundationPoseEngine.passesUprightGate(farStrongDepth, agreement: 3))
+        var sameMetricsNear = farStrongDepth
+        sameMetricsNear.tz = 0.60
+        XCTAssertFalse(FoundationPoseEngine.passesUprightGate(sameMetricsNear, agreement: 6))
+
+        let farBalanced = RerankComponents(
+            depthScore: 0.15, edgeScore: 0.16, inlierFraction: 0.51,
+            violationFraction: 0.22, validFraction: 0.60, tz: 0.90
+        )
+        XCTAssertTrue(FoundationPoseEngine.passesUprightGate(farBalanced, agreement: 3))
+        var farTooWeak = farBalanced
+        farTooWeak.inlierFraction = 0.49
+        XCTAssertFalse(FoundationPoseEngine.passesUprightGate(farTooWeak, agreement: 6))
+
+        // OOD positive neural logits (> 6.0) and non-finite logits must be rejected.
+        for oodScore: Float in [6.01, 15.0, 45.0, .nan, .infinity, -.infinity] {
+            XCTAssertFalse(
+                FoundationPoseEngine.passesUprightGate(nearStrongDepth, agreement: 6, score: oodScore),
+                "score \(oodScore) must be rejected"
+            )
         }
+        XCTAssertTrue(FoundationPoseEngine.passesUprightGate(nearStrongDepth, agreement: 3, score: 6.0))
+
+        // Opposing-cluster margin rejects ambiguous / symmetric near-ties.
+        XCTAssertFalse(
+            FoundationPoseEngine.passesUprightGate(nearStrongDepth, agreement: 6, score: -10.0, opposingFusedMargin: 0.49)
+        )
+        XCTAssertFalse(
+            FoundationPoseEngine.passesUprightGate(nearStrongDepth, agreement: 6, score: -10.0, opposingFusedMargin: .nan)
+        )
+        XCTAssertTrue(
+            FoundationPoseEngine.passesUprightGate(nearStrongDepth, agreement: 6, score: -10.0, opposingFusedMargin: nil)
+        )
+    }
+
+    func testUprightShortlistBuilds16PosesWithDistinctYaws180FlipAndTiltProbes() {
+        XCTAssertTrue(FoundationPoseEngine.uprightShortlist([]).isEmpty)
+
+        var base = simd_float4x4(simd_quatf(angle: 0.3, axis: SIMD3<Float>(1, 0, 0)))
+        base.columns.3 = SIMD4<Float>(0.04, -0.02, 0.65, 1)
+
+        // Build 40 upright yaws every 9°, ranked monotonically from 0°..351° so the
+        // 180° flip (index 20) would NOT naturally appear in the top 8 distinct yaws
+        // unless uprightShortlist explicitly injects it.
+        let ranked: [simd_float4x4] = (0..<40).map { step in
+            let yaw = Float(step) * (2.0 * Float.pi / 40.0)
+            return base * simd_float4x4(simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 0, 1)))
+        }
+
+        let batch = FoundationPoseEngine.uprightShortlist(ranked)
+        XCTAssertEqual(batch.count, 16)
+
+        // First 8 slots are rotationally distinct yaws (>= 18° separation).
+        let yaws = Array(batch.prefix(8))
+        let minSepRad = 17.9 * Float.pi / 180.0
+        for i in 0..<yaws.count {
+            for j in 0..<i {
+                let angle = simd_angle(simd_quatf(yaws[i]).inverse * simd_quatf(yaws[j]))
+                XCTAssertGreaterThanOrEqual(angle, minSepRad, "yaws \(i) and \(j) too close")
+            }
+        }
+
+        // The 180°-flipped yaw around #1 (local +Z half turn) is covered within <= 10°.
+        let flippedLead = ranked[0] * FoundationPoseEngine.localHalfTurns[2]
+        let hasFlip = yaws.contains { candidate in
+            simd_angle(simd_quatf(candidate).inverse * simd_quatf(flippedLead)) <= 10.0 * Float.pi / 180.0
+        }
+        XCTAssertTrue(hasFlip, "upright shortlist must explicitly test 180° flip of #1 yaw")
+
+        // When ranked contains only yaws in [0°, 153°] (no candidate near 180°), the exact
+        // 180°-flipped pose around #1 must be synthesized and injected into the 8 yaws.
+        let halfRing = Array(ranked.prefix(17))
+        let halfBatch = FoundationPoseEngine.uprightShortlist(halfRing)
+        XCTAssertEqual(halfBatch.count, 16)
+        let hasSynthesizedFlip = halfBatch.prefix(8).contains { candidate in
+            simd_angle(simd_quatf(candidate).inverse * simd_quatf(flippedLead)) < 0.1 * Float.pi / 180.0
+        }
+        XCTAssertTrue(hasSynthesizedFlip, "upright shortlist must synthesize 180° flip when absent from ranked")
+
+        // Remaining 8 slots are ±6° pitch/roll tilt probes around the top-2 yaws.
+        let tilts = Array(batch.dropFirst(8))
+        XCTAssertEqual(tilts.count, 8)
+        for (idx, tilt) in tilts.enumerated() {
+            let parent = yaws[idx / 4]
+            XCTAssertEqual(tilt.columns.3, parent.columns.3)
+            let angleDeg = simd_angle(simd_quatf(tilt).inverse * simd_quatf(parent)) * 180.0 / Float.pi
+            XCTAssertEqual(angleDeg, 6.0, accuracy: 0.05)
+        }
+
+        // Opposing-cluster margin helper returns nil when all poses agree, and exact margin otherwise.
+        let near = base * simd_float4x4(simd_quatf(angle: 0.02, axis: SIMD3<Float>(0, 0, 1)))
+        XCTAssertNil(FoundationPoseEngine.opposingClusterFusedMargin(
+            winner: 0, poses: [base, near], fused: [2.0, 1.8]
+        ))
+        let margin = FoundationPoseEngine.opposingClusterFusedMargin(
+            winner: 0, poses: [base, near, flippedLead], fused: [2.0, 1.8, 1.2]
+        )
+        XCTAssertNotNil(margin)
+        if let margin {
+            XCTAssertEqual(margin, 0.8, accuracy: 1e-5)
+        }
+    }
+
+    func testDynamicZFarPreventsLargeCADTemplateBlackout() throws {
+        // Formula verification for normal vs multi-meter CADs.
+        XCTAssertEqual(MetalCropRenderer.dynamicZFar(poseZ: 0.6, meshRadius: 0.15), 10.0, accuracy: 1e-5)
+        XCTAssertEqual(MetalCropRenderer.templateZFar(poseZ: 1.45, meshDiameter: 1.0), 10.0, accuracy: 1e-5)
+        XCTAssertEqual(MetalCropRenderer.dynamicZFar(poseZ: 2.0, meshRadius: 5.0), 15.5, accuracy: 1e-5)
+        XCTAssertEqual(MetalCropRenderer.templateZFar(poseZ: 14.5, meshDiameter: 10.0), 26.5, accuracy: 1e-5)
+
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let renderer = try MetalCropRenderer(device: device, size: 160, maxBatch: 1)
+
+        // Build a 10 m wide CAD triangle (diameter >= 10 m) whose standard template render
+        // sits at dist = 1.45 * diameter (> 14.5 m, which previously clipped behind zFar = 10.0).
+        let mesh = try CADTrackingMesh(
+            vertices: [
+                SIMD3<Float>(-5.0, -2.0, 0.0),
+                SIMD3<Float>( 5.0, -2.0, 0.0),
+                SIMD3<Float>( 0.0,  3.0, 0.0),
+            ],
+            normals: Array(repeating: SIMD3<Float>(0, 0, -1), count: 3),
+            colors: Array(repeating: SIMD3<Float>(0.7, 0.7, 0.7), count: 3),
+            indices: [0, 1, 2],
+            device: device
+        )
+        XCTAssertGreaterThan(mesh.diameter, 9.5)
+
+        let dist = mesh.diameter * 1.45
+        XCTAssertGreaterThan(dist, 10.0)
+        var pose = matrix_identity_float4x4
+        pose.columns.3 = SIMD4<Float>(0, 0, dist, 1)
+        let k = simd_float3x3(columns: (
+            SIMD3<Float>(280, 0, 0),
+            SIMD3<Float>(0, 280, 0),
+            SIMD3<Float>(112, 112, 1)
+        ))
+        var rgb = [Float](repeating: 0, count: 3 * 224 * 224)
+        let fgMask = rgb.withUnsafeMutableBytes { raw in
+            renderer.renderCADTemplate224Checked(
+                mesh: mesh, poseCentered: pose, K: k, rgbDst: raw.baseAddress!
+            )
+        }
+        let mask = try XCTUnwrap(fgMask)
+        let fgPixels = mask.reduce(0) { $0 + ($1 > 0.5 ? 1 : 0) }
+        XCTAssertGreaterThan(fgPixels, 500, "Large (>6.89 m) CAD template must not clip to black")
+    }
+
+    func testRerankExcludesCropBorderFromSilhouetteBoundary() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let renderer = try MetalCropRenderer(device: device, size: 160, maxBatch: 1)
+        let mesh = try CADTrackingMesh(
+            vertices: [SIMD3(-0.1, 0, 0), SIMD3(0.1, 0, 0), SIMD3(0, 0.05, 0)],
+            normals: Array(repeating: SIMD3(0, 0, -1), count: 3),
+            colors: Array(repeating: SIMD3(0.5, 0.5, 0.5), count: 3),
+            indices: [0, 1, 2],
+            device: device
+        )
+        let plane = 160 * 160
+        let rPtr = renderer.renderBatchBuffer.contents().assumingMemoryBound(to: Float.self)
+        let oPtr = renderer.obsBatchBuffer.contents().assumingMemoryBound(to: Float.self)
+        memset(rPtr, 0, renderer.renderBatchBuffer.length)
+        memset(oPtr, 0, renderer.obsBatchBuffer.length)
+
+        // Fill the entire 160x160 crop with rendered CAD (simulating a close-up/large CAD
+        // extending past all 4 crop boundaries) with uniform observed luma (no edges).
+        // Because every boundary pixel lies on the crop border (x==0/159 or y==0/159),
+        // zero false silhouette pixels should be counted.
+        for y in 0..<160 {
+            for x in 0..<160 {
+                let idx = y * 160 + x
+                rPtr[3 * plane + idx] = 0.01
+                oPtr[3 * plane + idx] = 0.01
+                oPtr[0 * plane + idx] = 0.5
+                oPtr[1 * plane + idx] = 0.5
+                oPtr[2 * plane + idx] = 0.5
+            }
+        }
+        // Now leave a single interior CAD edge at x = 80 with a sharp vertical luma step
+        // matching it, while the top/bottom/left borders remain clipped at y=0, y=159, x=0.
+        for y in 0..<160 {
+            for x in 80..<160 {
+                let idx = y * 160 + x
+                rPtr[3 * plane + idx] = 0.0
+                oPtr[0 * plane + idx] = 0.1
+                oPtr[1 * plane + idx] = 0.1
+                oPtr[2 * plane + idx] = 0.1
+            }
+        }
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r32Float, width: 160, height: 160, mipmapped: false
+        )
+        let depthTex = try XCTUnwrap(device.makeTexture(descriptor: desc))
+        var depthData = [Float](repeating: 0.5, count: 160 * 160)
+        depthTex.replace(
+            region: MTLRegionMake2D(0, 0, 160, 160), mipmapLevel: 0,
+            withBytes: &depthData, bytesPerRow: 160 * MemoryLayout<Float>.stride
+        )
+        let k = simd_float3x3(rows: [SIMD3(400, 0, 80), SIMD3(0, 400, 80), SIMD3(0, 0, 1)])
+        let frame = GPUFrameSnapshot(
+            yTex: depthTex, cbcrTex: depthTex, depthTex: depthTex,
+            obsWidth: 160, obsHeight: 160, depthWidth: 160, depthHeight: 160,
+            K: k, arkitWorldFromCam: matrix_identity_float4x4, timestamp: 0
+        )
+        var pose = matrix_identity_float4x4
+        pose.columns.3 = SIMD4<Float>(0, 0, 0.5, 1)
+        let comp = try renderer.rerankPackedBatch(
+            mesh: mesh, frame: frame, posesCentered: [pose][...], cropRatio: 1.1
+        )[0]
+        // Without crop-border exclusion, ~316 false border pixels (0 edge) would dilute
+        // the ~158 real silhouette pixels at x=79 by ~3x, dragging edgeScore below ~0.25.
+        XCTAssertGreaterThan(comp.edgeScore, 0.45, "Crop-border pixels must not dilute true silhouette edge score")
+    }
+
+    func testLiDARForegroundSegmenterHandlesLargeObjectBeyond2_5Meters() throws {
+        XCTAssertEqual(LiDARForegroundSegmenter.maxDepthMeters(objectDiameter: 0.20, referenceZ: 0.5), 2.5, accuracy: 1e-5)
+        XCTAssertEqual(LiDARForegroundSegmenter.maxDepthMeters(objectDiameter: 1.80, referenceZ: 3.2), 4.5, accuracy: 1e-5)
+
+        let w = 256, h = 192
+        let k = simd_float3x3(columns: (
+            SIMD3<Float>(210, 0, 0),
+            SIMD3<Float>(0, 210, 0),
+            SIMD3<Float>(Float(w) * 0.5, Float(h) * 0.5, 1)
+        ))
+        let objZ: Float = 3.2
+        var depth = [Float](repeating: .nan, count: w * h)
+        for vy in 72..<120 {
+            for ux in 96..<160 {
+                depth[vy * w + ux] = objZ
+            }
+        }
+        var hot = [Bool](repeating: false, count: 256)
+        var core = [Bool](repeating: false, count: 256)
+        for py in 6...9 {
+            for px in 6...9 {
+                hot[py * 16 + px] = true
+                core[py * 16 + px] = true
+            }
+        }
+        let refSeed = SIMD3<Float>(0, 0, objZ)
+        let res = depth.withUnsafeBufferPointer { buf in
+            LiDARForegroundSegmenter.segment(
+                depthPtr: buf.baseAddress!, depthWidth: w, depthHeight: h, depthStride: w,
+                rgbBuffer: nil, KDepth: k, gravityUp: SIMD3<Float>(repeating: 0),
+                referenceSeed: refSeed, objectDiameter: 1.8,
+                hotPatchMask: hot, corePatchMask: core,
+                cropRectDisplay: SIMD4<Float>(0, 0, 1, 1), rotation90CW: 0
+            )
+        }
+        XCTAssertGreaterThan(res.foregroundPixelCount, 1000)
+        let center = try XCTUnwrap(res.foregroundCenterCam)
+        XCTAssertEqual(center.z, objZ, accuracy: 0.30)
+    }
+
+    func testStage0DepthSigmaCapAndExtended4_5mRange() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let renderer = try MetalCropRenderer(device: device, size: 160, maxBatch: 1)
+        guard renderer.supportsTranslationSearch() else { throw XCTSkip("Requires 32-lane SIMD groups") }
+
+        let plane = 160 * 160
+        let buffer = renderer.renderBatchBuffer
+        memset(buffer.contents(), 0, buffer.length)
+        let pixels = buffer.contents().assumingMemoryBound(to: Float.self)
+        // Put a flat rendered surface at seed z (normalized z = 0.001 so it is non-zero).
+        for i in 0..<plane {
+            pixels[5 * plane + i] = 0.001
+        }
+        func constantTexture(_ value: Float) throws -> MTLTexture {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .r32Float, width: 1, height: 1, mipmapped: false
+            )
+            let texture = try XCTUnwrap(device.makeTexture(descriptor: desc))
+            var pixel = value
+            texture.replace(
+                region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0,
+                withBytes: &pixel, bytesPerRow: MemoryLayout<Float>.stride
+            )
+            return texture
+        }
+        let black = try constantTexture(0)
+        var k = matrix_identity_float3x3
+        k.columns.2 = SIMD3(0.5, 0.5, 1)
+
+        // 1. Extended 4.5 m depth range: a surface at 4.2 m must now produce a valid match (> 0.8),
+        //    whereas previously z >= 4.0 m was discarded.
+        let farFrame = GPUFrameSnapshot(
+            yTex: black, cbcrTex: black, depthTex: try constantTexture(4.2),
+            obsWidth: 1, obsHeight: 1, depthWidth: 1, depthHeight: 1, K: k,
+            arkitWorldFromCam: matrix_identity_float4x4, timestamp: 0
+        )
+        let farMatch = try renderer.searchTranslations(
+            frame: farFrame, seed: SIMD3(0, 0, 4.2), radius: 0.5, count: 1, culling: .depth
+        )[0]
+        XCTAssertGreaterThan(farMatch.w, 0.85, "Stage-0 search should accept valid LiDAR depth up to 4.5 m")
+
+        // 2. Depth sigma cap on a huge mesh (radius = 5.0 m): lattice step is 0.10 * 5.0 = 0.50 m
+        //    (z offsets ..., 1.5, 2.0, 2.5, ...). Place a wall at 2.25 m (25 cm from nearest lattice point).
+        //    With uncapped sigma = 0.60 m: dz = 0.25/0.60 = 0.417 -> weight = 0.85 (false inlier!).
+        //    With capped sigma = 0.08 m: dz = 0.25/0.08 = 3.125 -> weight = 0.093 - 0.25 penalty < 0!
+        let midWallFrame = GPUFrameSnapshot(
+            yTex: black, cbcrTex: black, depthTex: try constantTexture(2.25),
+            obsWidth: 1, obsHeight: 1, depthWidth: 1, depthHeight: 1, K: k,
+            arkitWorldFromCam: matrix_identity_float4x4, timestamp: 0
+        )
+        let wallMatch = try renderer.searchTranslations(
+            frame: midWallFrame, seed: SIMD3(0, 0, 2.0), radius: 5.0, count: 1, culling: .depth
+        )[0]
+        XCTAssertLessThan(wallMatch.w, 0.20, "Capped depth sigma must reject walls 25 cm away on huge meshes")
     }
 
     func testTranslationSearchRecoversOppositeDepthOffsetsInOneBatch() throws {

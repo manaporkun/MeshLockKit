@@ -204,7 +204,7 @@ extension MetalCropRenderer {
                 cropBBox: req.crop.renderBBox,
                 outSize: SIMD2<Float>(Float(S), Float(S)),
                 zNear: 0.01,
-                zFar: 10.0
+                zFar: Self.dynamicZFar(poseZ: req.poseCentered.columns.3.z, meshRadius: mesh.radius)
             )
             guard let rEnc = cmd.makeRenderCommandEncoder(descriptor: rp) else {
                 throw RenderError.batchEncodingFailed

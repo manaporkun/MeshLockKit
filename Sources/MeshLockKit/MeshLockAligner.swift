@@ -36,6 +36,10 @@ public final class MeshLockAligner: @unchecked Sendable {
     private var renderer: MetalCropRenderer?
     private var engine: FoundationPoseEngine?
     var detector: DINOv2CadDetector?
+    /// Precomputed local sub-CAD zones for large meshes (`diameter >= 1.6 m`); empty for normal parts.
+    var cadZones: [PreparedCADZone] = []
+    /// Cached full-mesh template bank for instant restoration after zone-routed registration.
+    var fullTemplateBank: CADTemplateBank?
     private var activeTemplateSource: TemplateBankSource?
     /// CoreML model directory actually used for the most recent detector load (defaults
     /// to `configuration.coreMLDirectory`). Kept separately so rollback restores the
@@ -238,9 +242,15 @@ public final class MeshLockAligner: @unchecked Sendable {
 
     private func activate(mesh: CADTrackingMesh, templates: TemplateBankSource) throws {
         let coreMLDirectory = activeDetectorDirectory ?? configuration.coreMLDirectory
+        let activeEngine: FoundationPoseEngine
+        let activeDetector: DINOv2CadDetector
+        let activeRenderer: MetalCropRenderer
         if let engine, let detector, let renderer {
             try detector.applyTemplateBank(templates, mesh: mesh, renderer: renderer)
             engine.setActiveMesh(mesh)
+            activeEngine = engine
+            activeDetector = detector
+            activeRenderer = renderer
         } else {
             let engine = try FoundationPoseEngine(
                 mesh: mesh, device: device, coreMLDirectory: coreMLDirectory
@@ -255,10 +265,19 @@ public final class MeshLockAligner: @unchecked Sendable {
             self.renderer = engine.renderer
             self.engine = engine
             self.detector = detector
+            activeEngine = engine
+            activeDetector = detector
+            activeRenderer = engine.renderer
         }
         self.activeDetectorDirectory = coreMLDirectory
         self.activeMesh = mesh
         self.activeTemplateSource = templates
+        rebuildLargeCADZones(
+            for: mesh,
+            detector: activeDetector,
+            renderer: activeRenderer,
+            engine: activeEngine
+        )
     }
 
     // MARK: - Runtime Detector Switching
@@ -309,6 +328,7 @@ public final class MeshLockAligner: @unchecked Sendable {
         try detector.applyTemplateBank(source, mesh: mesh, renderer: renderer)
         let loadMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         self.activeTemplateSource = source
+        refreshFullTemplateBankForZones(detector: detector)
         logger?.log(.info, category: .mesh, "Updated template bank (template_source=\(source.logName))", metrics: [
             "load_ms": loadMs,
             "template_source": Self.templateSourceCode(source),
@@ -402,6 +422,8 @@ public final class MeshLockAligner: @unchecked Sendable {
         // Memory safety: release the old detector BEFORE loading the new bundle so a
         // large 768-d model never coexists in RAM with the active detector.
         self.detector = nil
+        self.cadZones = []
+        self.fullTemplateBank = nil
         configuration.detectorModelName = requestedName
 
         // No CAD pipeline yet: record the requested detector, directory, and templates
@@ -427,6 +449,9 @@ public final class MeshLockAligner: @unchecked Sendable {
             self.activeTemplateSource = effectiveTemplates
             self.activeDetectorDirectory = resolvedDirectory
             self.pendingTemplateSource = nil
+            if let engine = self.engine {
+                rebuildLargeCADZones(for: mesh, detector: newDetector, renderer: renderer, engine: engine)
+            }
             logger?.log(.info, category: .detect, "Switched detector to \(requestedName)", metrics: [
                 "descriptor_dim": Double(newDetector.descriptorDimension),
                 "view_count": Double(newDetector.activeTemplateViewCount),
@@ -453,6 +478,9 @@ public final class MeshLockAligner: @unchecked Sendable {
                 self.detector = restored
                 self.activeTemplateSource = previousSource
                 self.activeDetectorDirectory = previousDirectory
+                if let engine = self.engine {
+                    rebuildLargeCADZones(for: mesh, detector: restored, renderer: renderer, engine: engine)
+                }
             } catch {
                 let restoreError = error
                 self.activeTemplateSource = nil

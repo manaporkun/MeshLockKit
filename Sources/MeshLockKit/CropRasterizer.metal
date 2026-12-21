@@ -391,8 +391,11 @@ kernel void fp_rerank_scores(
 
     uint cFg = fg ? 1u : 0u;
     uint cBoth = both ? 1u : 0u;
-    uint cInl = (both && fabs(dz) <= 0.012) ? 1u : 0u;
-    bool isViol = (both && dz > 0.020);
+    float farExtra = max(0.0, rz - 1.0);
+    float inlTol = 0.012 + farExtra * 0.010;
+    float violTol = 0.020 + farExtra * 0.015;
+    uint cInl = (both && fabs(dz) <= inlTol) ? 1u : 0u;
+    bool isViol = (both && dz > violTol);
     if (isViol && u.depthWidth > 1 && u.depthHeight > 1) {
         // 1-LiDAR-pixel silhouette edge-bleed filter:
         // ARKit's 256x192 smoothed LiDAR blends foreground and background across 1 LiDAR pixel
@@ -519,15 +522,16 @@ kernel void fp_rerank_scores(
     }
 
     uint cBnd = 0u; uint cEdge = 0u;
-    if (fg) {
-        // Silhouette: any 4-neighbour outside the rendered CAD mask (image border counts as outside).
+    if (fg && gid.x > 0 && gid.y > 0 && gid.x + 1 < S && gid.y + 1 < S) {
+        // Silhouette: any 4-neighbour outside the rendered CAD mask.
+        // Pixels on the crop border (x == 0, S-1 or y == 0, S-1) are artificial
+        // crop-clipping edges for large/partial CADs, not true CAD silhouettes.
         bool boundary = false;
         const int dxs[4] = {1, -1, 0, 0};
         const int dys[4] = {0, 0, 1, -1};
         for (int k = 0; k < 4; k++) {
             int nx = int(gid.x) + dxs[k];
             int ny = int(gid.y) + dys[k];
-            if (nx < 0 || ny < 0 || nx >= int(S) || ny >= int(S)) { boundary = true; break; }
             uint nidx = uint(ny) * S + uint(nx);
             float nz = renderIn[base + 5 * plane + nidx] * u.radius + u.tz;
             bool nfg = (renderIn[base + 3 * plane + nidx] != 0.0 || renderIn[base + 4 * plane + nidx] != 0.0
@@ -535,7 +539,17 @@ kernel void fp_rerank_scores(
             if (!nfg) { boundary = true; break; }
         }
         bool occluded = both && dz < -0.015;
-        if (boundary && !occluded) {
+        bool insideCameraFrame = true;
+        if (boundary && !occluded && u.obsWidth > 2 && u.obsHeight > 2) {
+            float cropW = max(u.cropBox.z - u.cropBox.x, 1.0);
+            float cropH = max(u.cropBox.w - u.cropBox.y, 1.0);
+            float uPx = u.cropBox.x + (float(gid.x) + 0.5) * (cropW / float(S));
+            float vPx = u.cropBox.y + (float(gid.y) + 0.5) * (cropH / float(S));
+            if (uPx < 1.0 || uPx >= float(u.obsWidth) - 1.0 || vPx < 1.0 || vPx >= float(u.obsHeight) - 1.0) {
+                insideCameraFrame = false;
+            }
+        }
+        if (boundary && !occluded && insideCameraFrame) {
             cBnd = 1u;
             // Sobel magnitude of observed luma (edge-replicated 3x3 neighbourhood),
             // with bounded exposure compensation so dim matte/metallic parts retain
@@ -692,11 +706,14 @@ kernel void fp_search_translation_blocks(
         if (any(uv < 0) || any(uv >= 1)) continue;
         uint2 dCoord = uint2(uv * depthSize);
         float z = depth.read(dCoord).r;
-        if (!(z >= 0.06 && z < 4)) continue;
+        if (!(z >= 0.06 && z < 4.5)) continue;
         valid++;
         // Discount luma differences and support-plane pixels. Penalize
         // projected surfaces in free space more than foreground occlusions.
-        float dz = (z - p.z) / (0.12 * radius);
+        // Cap depth tolerance smoothly for huge meshes so distant walls/floors
+        // do not score as depth inliers.
+        float depthSigma = max(min(0.12 * radius, 0.08), 1e-4);
+        float dz = (z - p.z) / depthSigma;
         float weight = 1 / (1 + dz * dz);
         float fgWeight = 1.0;
         if (hasFgMask) {

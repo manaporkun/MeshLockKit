@@ -56,6 +56,22 @@ struct ForegroundSegmentationResult: Sendable {
 ///    while touching clutter (e.g. a dark vertical mouse) is cut cleanly at the seam.
 enum LiDARForegroundSegmenter {
 
+    /// Maximum LiDAR depth considered for support-plane and foreground segmentation.
+    /// Keeps the 2.5 m tabletop ceiling for small parts while scaling up to 4.5 m
+    /// (LiDAR usable range / `maxLiDARDetectionDepth`) for large parts viewed at 2–4 m.
+    static func maxDepthMeters(objectDiameter: Float, referenceZ: Float = 0) -> Float {
+        let diameterBound = (objectDiameter.isFinite && objectDiameter > 0)
+            ? objectDiameter * 2.5
+            : 2.5
+        let refMargin: Float = (objectDiameter.isFinite && objectDiameter > 0)
+            ? max(0.5, objectDiameter)
+            : 0.5
+        let refBound = (referenceZ.isFinite && referenceZ > 0)
+            ? referenceZ + refMargin
+            : 2.5
+        return min(4.5, max(2.5, max(diameterBound, refBound)))
+    }
+
     /// Estimate the dominant horizontal support plane (table/desk/floor) in OpenCV camera space
     /// using `h = dot(P, upN)` where `upN = normalize(gravityUpInCvCam)`.
     ///
@@ -88,13 +104,14 @@ enum LiDARForegroundSegmenter {
         let fx = KDepth[0][0], fy = KDepth[1][1]
         let cx = KDepth[2][0], cy = KDepth[2][1]
         let maxDistFromRef = max(0.65, objectDiameter * 3.5)
+        let maxDepth = maxDepthMeters(objectDiameter: objectDiameter, referenceZ: refZ)
 
         // Stride by 2 in x/y (~12k samples -> ~0.12 ms)
         for vy in Swift.stride(from: 0, to: height, by: 2) {
             let row = depthPtr.advanced(by: vy * stride)
             for ux in Swift.stride(from: 0, to: width, by: 2) {
                 let z = row[ux]
-                guard z.isFinite, z > 0.08, z < 2.5, abs(z - refZ) < maxDistFromRef else { continue }
+                guard z.isFinite, z > 0.08, z < maxDepth, abs(z - refZ) < maxDistFromRef else { continue }
                 let px = (Float(ux) - cx) * z / fx
                 let py = (Float(vy) - cy) * z / fy
                 let h = px * upN.x + py * upN.y + z * upN.z
@@ -132,7 +149,7 @@ enum LiDARForegroundSegmenter {
             let row = depthPtr.advanced(by: vy * stride)
             for ux in Swift.stride(from: 0, to: width, by: 2) {
                 let z = row[ux]
-                guard z.isFinite, z > 0.08, z < 2.5, abs(z - refZ) < maxDistFromRef else { continue }
+                guard z.isFinite, z > 0.08, z < maxDepth, abs(z - refZ) < maxDistFromRef else { continue }
                 let p = SIMD3<Float>((Float(ux) - cx) * z / fx, (Float(vy) - cy) * z / fy, z)
                 let h = simd_dot(p, upN)
                 if abs(h - roughH) <= 0.012 {
@@ -253,6 +270,7 @@ enum LiDARForegroundSegmenter {
 
         // 1. Pre-classify pixels as elevated (`128`) vs support-plane / out-of-range (`0`),
         //    and gather core foreground seed pixels inside the DINOv2 core.
+        let maxDepth = maxDepthMeters(objectDiameter: objectDiameter, referenceZ: referenceSeed.z)
         let maxRangeFromSeed = max(objectDiameter * 1.15, 0.24)
         let tableMargin: Float = 0.008 // 8 mm above detected support plane
         var coreSeeds: [Int] = []
@@ -266,7 +284,7 @@ enum LiDARForegroundSegmenter {
             let outRow = vy * dW
             for ux in 0..<dW {
                 let z = row[ux]
-                guard z.isFinite, z > 0.08, z < 2.5 else { continue }
+                guard z.isFinite, z > 0.08, z < maxDepth else { continue }
                 let p = SIMD3<Float>((Float(ux) - cx) * z / fx, (Float(vy) - cy) * z / fy, z)
                 guard simd_distance(p, referenceSeed) <= maxRangeFromSeed else { continue }
 
@@ -302,7 +320,7 @@ enum LiDARForegroundSegmenter {
                 let outRow = vy * dW
                 for ux in 0..<dW {
                     let z = row[ux]
-                    guard z.isFinite, z > 0.08, z < 2.5 else { continue }
+                    guard z.isFinite, z > 0.08, z < maxDepth else { continue }
                     let p = SIMD3<Float>((Float(ux) - cx) * z / fx, (Float(vy) - cy) * z / fy, z)
                     guard simd_distance(p, referenceSeed) <= objectDiameter * 0.65 else { continue }
                     if let pIdx = patchIndex(ux: ux, vy: vy), corePatchMask[pIdx] {
@@ -403,7 +421,7 @@ enum LiDARForegroundSegmenter {
                 guard mask[nIdx] == 128 else { continue } // only expand into elevated unvisited pixels
 
                 let nz = depthPtr[ny * dStride + nx]
-                guard nz.isFinite, nz > 0.08, nz < 2.5 else { continue }
+                guard nz.isFinite, nz > 0.08, nz < maxDepth else { continue }
                 let inHot = patchIndex(ux: nx, vy: ny).map { hotPatchMask[$0] } ?? false
                 let maxDz = inHot ? hotStepDz : fringeStepDz
                 guard abs(nz - cz) <= maxDz else { continue }
