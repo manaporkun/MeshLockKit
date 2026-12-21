@@ -38,244 +38,64 @@ struct EdgePolishScore: Sendable, Equatable {
     let scoreSum: UInt32
 }
 
+/// Request to rasterize and extract silhouette edge samples into a dedicated GPU buffer slot.
+struct EdgeSampleExtractionRequest {
+    let slot: Int
+    let frame: GPUFrameSnapshot
+    let poseCentered: simd_float4x4
+    let crop: CropWindow
+}
+
+/// Request to score one or more candidate poses against a view's resident GPU edge samples.
+struct EdgeScoreViewRequest {
+    let slot: Int
+    let frame: GPUFrameSnapshot
+    let basePoseCentered: simd_float4x4
+    let posesCentered: [simd_float4x4]
+    let sampleCount: Int
+    let sigma: Float
+    let halfPixelNative: Float
+}
+
+/// Request to accumulate a coupled 6-DoF IRLS normal-equation system for one resident view slot.
+struct EdgeIrlsViewRequest {
+    let slot: Int
+    let frame: GPUFrameSnapshot
+    let poseCentered: simd_float4x4
+    let referencePose: simd_float4x4
+    let sampleCount: Int
+    let sigma: Float
+    let halfPixelNative: Float
+    let radiusPx: Float
+    let stepPx: Float
+    let gridCount: Int
+    let residualScalePx: Float
+    let ambiguityGuardPx: Float
+}
+
 extension MetalCropRenderer {
     static let edgeIrlsThreadgroupSize = 128
     static let edgeIrlsPartialStride = 32
     static let edgeIrlsGroupCount =
         (SilhouetteEdgePolish.sampleCapacity + edgeIrlsThreadgroupSize - 1) / edgeIrlsThreadgroupSize
 
-    /// Render one pose at high resolution and extract the fixed CAD-local silhouette contour
-    /// samples used by the continuous sub-pixel edge polish objective.
-    func extractEdgeSamples(
-        mesh: CADTrackingMesh,
-        frame: GPUFrameSnapshot,
-        poseCentered: simd_float4x4,
-        crop: CropWindow
-    ) throws -> [EdgeSample] {
-        let count = try extractEdgeSamplesIntoBuffer(
-            mesh: mesh, frame: frame, poseCentered: poseCentered, crop: crop
-        )
-        let ptr = edgeSampleBuffer.contents().assumingMemoryBound(to: EdgeSample.self)
-        return Array(UnsafeBufferPointer(start: ptr, count: count))
-    }
-
-    /// Upload previously extracted silhouette samples into the shared GPU edge buffers.
-    func loadEdgeSamples(_ samples: [EdgeSample]) {
-        guard !samples.isEmpty else { return }
-        let count = min(samples.count, SilhouetteEdgePolish.sampleCapacity)
-        let ptr = edgeSampleBuffer.contents().assumingMemoryBound(to: EdgeSample.self)
-        samples.withUnsafeBufferPointer { buffer in
-            if let base = buffer.baseAddress {
-                memcpy(ptr, base, count * MemoryLayout<EdgeSample>.stride)
+    private static func validateUniqueSlots(_ slots: [Int]) throws -> Int {
+        var maxSlot = 0
+        for i in 0..<slots.count {
+            let slot = slots[i]
+            guard slot >= 0 else { throw RenderError.batchEncodingFailed }
+            if slot > maxSlot { maxSlot = slot }
+            for j in (i + 1)..<slots.count {
+                guard slots[j] != slot else { throw RenderError.batchEncodingFailed }
             }
         }
-        edgeSampleCountBuffer.contents()
-            .assumingMemoryBound(to: UInt32.self).pointee = UInt32(count)
+        return maxSlot
     }
 
-    /// Shared extraction path that leaves the samples resident in the GPU edge buffers.
-    private func extractEdgeSamplesIntoBuffer(
-        mesh: CADTrackingMesh,
-        frame: GPUFrameSnapshot,
-        poseCentered: simd_float4x4,
-        crop: CropWindow
-    ) throws -> Int {
-        guard let cmd = commandQueue.makeCommandBuffer() else {
-            throw RenderError.batchEncodingFailed
-        }
-        let S = SilhouetteEdgePolish.renderSize
-        let countPtr = edgeSampleCountBuffer.contents().assumingMemoryBound(to: UInt32.self)
-        countPtr.pointee = 0
-
-        let rp = MTLRenderPassDescriptor()
-        rp.colorAttachments[0].texture = polishColorTexture
-        rp.colorAttachments[0].loadAction = .clear
-        rp.colorAttachments[0].storeAction = .store
-        rp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-        rp.colorAttachments[1].texture = polishXyzTexture
-        rp.colorAttachments[1].loadAction = .clear
-        rp.colorAttachments[1].storeAction = .store
-        rp.colorAttachments[1].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-        rp.depthAttachment.texture = polishDepthTexture
-        rp.depthAttachment.loadAction = .clear
-        rp.depthAttachment.storeAction = .dontCare
-        rp.depthAttachment.clearDepth = 1.0
-
-        var rUniforms = RenderUniforms(
-            pose: poseCentered,
-            K: frame.K,
-            cropBBox: crop.renderBBox,
-            outSize: SIMD2<Float>(Float(S), Float(S)),
-            zNear: 0.01,
-            zFar: 10.0
-        )
-        guard let rEnc = cmd.makeRenderCommandEncoder(descriptor: rp) else {
-            throw RenderError.batchEncodingFailed
-        }
-        rEnc.setRenderPipelineState(renderPipeline)
-        rEnc.setDepthStencilState(depthStencilState)
-        rEnc.setCullMode(.none)
-        rEnc.setVertexBuffer(mesh.vertexBuffer, offset: 0, index: 0)
-        rEnc.setVertexBytes(&rUniforms, length: MemoryLayout<RenderUniforms>.stride, index: 1)
-        rEnc.drawIndexedPrimitives(
-            type: .triangle,
-            indexCount: mesh.indexCount,
-            indexType: .uint32,
-            indexBuffer: mesh.indexBuffer,
-            indexBufferOffset: 0
-        )
-        rEnc.endEncoding()
-
-        var u = EdgeExtractUniforms(
-            pose: poseCentered,
-            dims: SIMD4<UInt32>(
-                UInt32(S), UInt32(SilhouetteEdgePolish.sampleCapacity),
-                SilhouetteEdgePolish.includeSelfOcclusionEdges ? 1 : 0, 0
-            ),
-            params: SIMD4<Float>(
-                mesh.radius,
-                SilhouetteEdgePolish.selfOcclusionMinJumpMeters,
-                SilhouetteEdgePolish.selfOcclusionRadiusJumpScale, 0
-            )
-        )
-        guard let cEnc = cmd.makeComputeCommandEncoder() else {
-            throw RenderError.batchEncodingFailed
-        }
-        let tgSize = MTLSize(width: 16, height: 16, depth: 1)
-        let tgCount = MTLSize(width: (S + 15) / 16, height: (S + 15) / 16, depth: 1)
-        cEnc.setComputePipelineState(edgeExtractPipeline)
-        cEnc.setTexture(polishXyzTexture, index: 0)
-        cEnc.setBuffer(edgeSampleBuffer, offset: 0, index: 0)
-        cEnc.setBuffer(edgeSampleCountBuffer, offset: 0, index: 1)
-        cEnc.setBytes(&u, length: MemoryLayout<EdgeExtractUniforms>.stride, index: 2)
-        cEnc.dispatchThreadgroups(tgCount, threadsPerThreadgroup: tgSize)
-        cEnc.endEncoding()
-
-        cmd.commit()
-        cmd.waitUntilCompleted()
-        guard cmd.status == .completed else { throw cmd.error ?? RenderError.commandFailed }
-        return min(Int(countPtr.pointee), SilhouetteEdgePolish.sampleCapacity)
-    }
-
-    /// Score candidate poses against the fixed silhouette samples at native RGB resolution.
-    func edgePolishScores(
-        frame: GPUFrameSnapshot,
-        basePoseCentered: simd_float4x4,
-        posesCentered: [simd_float4x4],
-        sampleCount: Int,
-        sigma: Float,
-        halfPixelNative: Float
-    ) throws -> [EdgePolishScore] {
-        let count = posesCentered.count
-        guard count > 0, count <= SilhouetteEdgePolish.maxCandidatesPerBatch,
-              sampleCount > 0, sampleCount <= SilhouetteEdgePolish.sampleCapacity,
-              let cmd = commandQueue.makeCommandBuffer() else {
-            throw RenderError.batchEncodingFailed
-        }
-        let posesPtr = edgePoseBuffer.contents().assumingMemoryBound(to: simd_float4x4.self)
-        for i in 0..<count { posesPtr[i] = posesCentered[i] }
-        let statsPtr = edgePolishStatsBuffer.contents().assumingMemoryBound(to: UInt32.self)
-        memset(edgePolishStatsBuffer.contents(), 0, count * 4 * MemoryLayout<UInt32>.stride)
-
-        let k = frame.K
-        var u = EdgeScoreUniforms(
-            basePose: basePoseCentered,
-            K: SIMD4<Float>(k[0][0], k[1][1], k[2][0], k[2][1]),
-            params: SIMD4<Float>(sigma, halfPixelNative, 0, 0),
-            dims: SIMD4<UInt32>(UInt32(count), UInt32(sampleCount), UInt32(frame.obsWidth), UInt32(frame.obsHeight)),
-            depthDims: SIMD4<UInt32>(UInt32(frame.depthWidth), UInt32(frame.depthHeight), 0, 0)
-        )
-        guard let depthTex = frame.depthTex,
-              let enc = cmd.makeComputeCommandEncoder() else {
-            throw RenderError.batchEncodingFailed
-        }
-        enc.setComputePipelineState(edgeScorePipeline)
-        enc.setTexture(frame.yTex, index: 0)
-        enc.setTexture(frame.cbcrTex, index: 1)
-        enc.setTexture(depthTex, index: 2)
-        enc.setBuffer(edgeSampleBuffer, offset: 0, index: 0)
-        enc.setBuffer(edgePoseBuffer, offset: 0, index: 1)
-        enc.setBuffer(edgePolishStatsBuffer, offset: 0, index: 2)
-        enc.setBytes(&u, length: MemoryLayout<EdgeScoreUniforms>.stride, index: 3)
-        let groups = MTLSize(width: (sampleCount + 63) / 64, height: count, depth: 1)
-        enc.dispatchThreadgroups(groups, threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
-        enc.endEncoding()
-
-        cmd.commit()
-        cmd.waitUntilCompleted()
-        guard cmd.status == .completed else { throw cmd.error ?? RenderError.commandFailed }
-
-        return (0..<count).map { b in
-            let base = b * 4
-            let n = Int(statsPtr[base])
-            let sum = statsPtr[base + 1]
-            let denom = max(n, 1)
-            let score = n > 0 ? Float(sum) / (10000.0 * Float(denom)) : 0
-            return EdgePolishScore(edgeScore: score, boundaryPixels: n, scoreSum: sum)
-        }
-    }
-
-    /// Accumulate one coupled 6-DoF IRLS normal-equation system over the fixed edge samples.
-    func edgeIrlsSystem(
-        frame: GPUFrameSnapshot,
-        poseCentered: simd_float4x4,
-        referencePose: simd_float4x4,
-        sampleCount: Int,
-        sigma: Float,
-        halfPixelNative: Float,
-        radiusPx: Float,
-        stepPx: Float,
-        gridCount: Int,
-        residualScalePx: Float,
-        ambiguityGuardPx: Float
-    ) throws -> EdgeNormalSystem {
-        let groupCount = max(1, (sampleCount + Self.edgeIrlsThreadgroupSize - 1) / Self.edgeIrlsThreadgroupSize)
-        guard sampleCount > 0, groupCount <= Self.edgeIrlsGroupCount,
-              let cmd = commandQueue.makeCommandBuffer() else {
-            throw RenderError.batchEncodingFailed
-        }
-        let k = frame.K
-        var u = EdgeIrlsUniforms(
-            pose: poseCentered,
-            referencePose: referencePose,
-            K: SIMD4<Float>(k[0][0], k[1][1], k[2][0], k[2][1]),
-            params: SIMD4<Float>(sigma, halfPixelNative, radiusPx, stepPx),
-            robust: SIMD4<Float>(
-                residualScalePx,
-                SilhouetteEdgePolish.minEdgeScore,
-                SilhouetteEdgePolish.strongEdgeScore,
-                ambiguityGuardPx
-            ),
-            scales: SIMD4<Float>(
-                SilhouetteEdgePolish.maxTranslationMeters,
-                SilhouetteEdgePolish.maxRotationRadians, 0, 0
-            ),
-            dims: SIMD4<UInt32>(
-                UInt32(sampleCount), UInt32(frame.obsWidth), UInt32(frame.obsHeight), UInt32(gridCount)
-            ),
-            depthDims: SIMD4<UInt32>(
-                UInt32(frame.depthWidth), UInt32(frame.depthHeight), 0, 0
-            )
-        )
-        guard let depthTex = frame.depthTex,
-              let enc = cmd.makeComputeCommandEncoder() else { throw RenderError.batchEncodingFailed }
-        enc.setComputePipelineState(edgeIrlsPipeline)
-        enc.setTexture(frame.yTex, index: 0)
-        enc.setTexture(frame.cbcrTex, index: 1)
-        enc.setTexture(depthTex, index: 2)
-        enc.setBuffer(edgeSampleBuffer, offset: 0, index: 0)
-        enc.setBuffer(edgeIrlsPartialBuffer, offset: 0, index: 1)
-        enc.setBytes(&u, length: MemoryLayout<EdgeIrlsUniforms>.stride, index: 2)
-        enc.dispatchThreadgroups(
-            MTLSize(width: groupCount, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: Self.edgeIrlsThreadgroupSize, height: 1, depth: 1)
-        )
-        enc.endEncoding()
-        cmd.commit()
-        cmd.waitUntilCompleted()
-        guard cmd.status == .completed else { throw cmd.error ?? RenderError.commandFailed }
-
-        let partials = edgeIrlsPartialBuffer.contents().assumingMemoryBound(to: Float.self)
+    private static func reduceEdgeIrlsPartials(
+        partials: UnsafePointer<Float>,
+        groupCount: Int
+    ) -> EdgeNormalSystem {
         var h = [Double](repeating: 0, count: 36)
         var b = [Double](repeating: 0, count: 6)
         var weightSum = 0.0
@@ -305,6 +125,394 @@ extension MetalCropRenderer {
         )
     }
 
+    /// Render one pose at high resolution and extract the fixed CAD-local silhouette contour
+    /// samples used by the continuous sub-pixel edge polish objective.
+    func extractEdgeSamples(
+        mesh: CADTrackingMesh,
+        frame: GPUFrameSnapshot,
+        poseCentered: simd_float4x4,
+        crop: CropWindow
+    ) throws -> [EdgeSample] {
+        let count = try extractEdgeSamplesIntoBuffer(
+            mesh: mesh, frame: frame, poseCentered: poseCentered, crop: crop
+        )
+        let ptr = edgeSampleBuffer.contents().assumingMemoryBound(to: EdgeSample.self)
+        return Array(UnsafeBufferPointer(start: ptr, count: count))
+    }
+
+    /// Upload previously extracted silhouette samples into the shared GPU edge buffers (slot 0).
+    func loadEdgeSamples(_ samples: [EdgeSample]) {
+        guard !samples.isEmpty else { return }
+        recordEdgePolishLoad()
+        let count = min(samples.count, SilhouetteEdgePolish.sampleCapacity)
+        let ptr = edgeSampleBuffer.contents().assumingMemoryBound(to: EdgeSample.self)
+        samples.withUnsafeBufferPointer { buffer in
+            if let base = buffer.baseAddress {
+                memcpy(ptr, base, count * MemoryLayout<EdgeSample>.stride)
+            }
+        }
+        edgeSampleCountBuffer.contents()
+            .assumingMemoryBound(to: UInt32.self).pointee = UInt32(count)
+    }
+
+    /// Extract high-resolution silhouette contour samples for one or more views into dedicated
+    /// GPU buffer slices in a single Metal command buffer.
+    func extractEdgeSamplesBatch(
+        mesh: CADTrackingMesh,
+        requests: [EdgeSampleExtractionRequest]
+    ) throws -> [Int] {
+        guard !requests.isEmpty else { return [] }
+        let maxSlot = try Self.validateUniqueSlots(requests.map(\.slot))
+        try ensureMultiViewEdgeCapacity(maxSlot + 1)
+
+        guard let cmd = commandQueue.makeCommandBuffer() else {
+            throw RenderError.batchEncodingFailed
+        }
+        let S = SilhouetteEdgePolish.renderSize
+        let tgSize = MTLSize(width: 16, height: 16, depth: 1)
+        let tgCount = MTLSize(width: (S + 15) / 16, height: (S + 15) / 16, depth: 1)
+
+        var countPointers: [UnsafeMutablePointer<UInt32>] = []
+        countPointers.reserveCapacity(requests.count)
+
+        for req in requests {
+            let sampleSlice = try edgeSampleSlice(forSlot: req.slot)
+            let countSlice = try edgeSampleCountSlice(forSlot: req.slot)
+            let countPtr = countSlice.buffer.contents()
+                .advanced(by: countSlice.offset)
+                .assumingMemoryBound(to: UInt32.self)
+            countPtr.pointee = 0
+            countPointers.append(countPtr)
+
+            let rp = MTLRenderPassDescriptor()
+            rp.colorAttachments[0].texture = polishColorTexture
+            rp.colorAttachments[0].loadAction = .clear
+            rp.colorAttachments[0].storeAction = .store
+            rp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+            rp.colorAttachments[1].texture = polishXyzTexture
+            rp.colorAttachments[1].loadAction = .clear
+            rp.colorAttachments[1].storeAction = .store
+            rp.colorAttachments[1].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+            rp.depthAttachment.texture = polishDepthTexture
+            rp.depthAttachment.loadAction = .clear
+            rp.depthAttachment.storeAction = .dontCare
+            rp.depthAttachment.clearDepth = 1.0
+
+            var rUniforms = RenderUniforms(
+                pose: req.poseCentered,
+                K: req.frame.K,
+                cropBBox: req.crop.renderBBox,
+                outSize: SIMD2<Float>(Float(S), Float(S)),
+                zNear: 0.01,
+                zFar: 10.0
+            )
+            guard let rEnc = cmd.makeRenderCommandEncoder(descriptor: rp) else {
+                throw RenderError.batchEncodingFailed
+            }
+            rEnc.setRenderPipelineState(renderPipeline)
+            rEnc.setDepthStencilState(depthStencilState)
+            rEnc.setCullMode(.none)
+            rEnc.setVertexBuffer(mesh.vertexBuffer, offset: 0, index: 0)
+            rEnc.setVertexBytes(&rUniforms, length: MemoryLayout<RenderUniforms>.stride, index: 1)
+            rEnc.drawIndexedPrimitives(
+                type: .triangle,
+                indexCount: mesh.indexCount,
+                indexType: .uint32,
+                indexBuffer: mesh.indexBuffer,
+                indexBufferOffset: 0
+            )
+            rEnc.endEncoding()
+
+            var u = EdgeExtractUniforms(
+                pose: req.poseCentered,
+                dims: SIMD4<UInt32>(
+                    UInt32(S), UInt32(SilhouetteEdgePolish.sampleCapacity),
+                    SilhouetteEdgePolish.includeSelfOcclusionEdges ? 1 : 0, 0
+                ),
+                params: SIMD4<Float>(
+                    mesh.radius,
+                    SilhouetteEdgePolish.selfOcclusionMinJumpMeters,
+                    SilhouetteEdgePolish.selfOcclusionRadiusJumpScale, 0
+                )
+            )
+            guard let cEnc = cmd.makeComputeCommandEncoder() else {
+                throw RenderError.batchEncodingFailed
+            }
+            cEnc.setComputePipelineState(edgeExtractPipeline)
+            cEnc.setTexture(polishXyzTexture, index: 0)
+            cEnc.setBuffer(sampleSlice.buffer, offset: sampleSlice.offset, index: 0)
+            cEnc.setBuffer(countSlice.buffer, offset: countSlice.offset, index: 1)
+            cEnc.setBytes(&u, length: MemoryLayout<EdgeExtractUniforms>.stride, index: 2)
+            cEnc.dispatchThreadgroups(tgCount, threadsPerThreadgroup: tgSize)
+            cEnc.endEncoding()
+        }
+
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        guard cmd.status == .completed else { throw cmd.error ?? RenderError.commandFailed }
+        recordEdgePolishExtraction(viewCount: requests.count)
+
+        return countPointers.map { min(Int($0.pointee), SilhouetteEdgePolish.sampleCapacity) }
+    }
+
+    /// Shared extraction path that leaves the samples resident in slot 0 GPU edge buffers.
+    private func extractEdgeSamplesIntoBuffer(
+        mesh: CADTrackingMesh,
+        frame: GPUFrameSnapshot,
+        poseCentered: simd_float4x4,
+        crop: CropWindow
+    ) throws -> Int {
+        try extractEdgeSamplesBatch(
+            mesh: mesh,
+            requests: [
+                EdgeSampleExtractionRequest(
+                    slot: 0, frame: frame, poseCentered: poseCentered, crop: crop
+                )
+            ]
+        )[0]
+    }
+
+    /// Score batches of candidate poses across one or more resident view slots in a single
+    /// Metal command buffer and compute encoder.
+    func edgePolishScoresBatch(
+        requests: [EdgeScoreViewRequest]
+    ) throws -> [[EdgePolishScore]] {
+        guard !requests.isEmpty else { return [] }
+        let maxSlot = try Self.validateUniqueSlots(requests.map(\.slot))
+        var totalCandidates = 0
+        for req in requests {
+            let count = req.posesCentered.count
+            guard count > 0, count <= SilhouetteEdgePolish.maxCandidatesPerBatch,
+                  req.sampleCount > 0, req.sampleCount <= SilhouetteEdgePolish.sampleCapacity,
+                  req.frame.depthTex != nil else {
+                throw RenderError.batchEncodingFailed
+            }
+            totalCandidates += count
+        }
+        try ensureMultiViewEdgeCapacity(maxSlot + 1)
+
+        guard let cmd = commandQueue.makeCommandBuffer(),
+              let enc = cmd.makeComputeCommandEncoder() else {
+            throw RenderError.batchEncodingFailed
+        }
+        enc.setComputePipelineState(edgeScorePipeline)
+
+        var statsPointers: [(ptr: UnsafeMutablePointer<UInt32>, count: Int)] = []
+        statsPointers.reserveCapacity(requests.count)
+
+        for req in requests {
+            let count = req.posesCentered.count
+            let sampleSlice = try edgeSampleSlice(forSlot: req.slot)
+            let poseSlice = try edgePoseSlice(forSlot: req.slot)
+            let statsSlice = try edgePolishStatsSlice(forSlot: req.slot)
+
+            let posesPtr = poseSlice.buffer.contents()
+                .advanced(by: poseSlice.offset)
+                .assumingMemoryBound(to: simd_float4x4.self)
+            for i in 0..<count { posesPtr[i] = req.posesCentered[i] }
+
+            let statsRaw = statsSlice.buffer.contents().advanced(by: statsSlice.offset)
+            memset(statsRaw, 0, count * 4 * MemoryLayout<UInt32>.stride)
+            statsPointers.append((statsRaw.assumingMemoryBound(to: UInt32.self), count))
+
+            guard let depthTex = req.frame.depthTex else {
+                enc.endEncoding()
+                throw RenderError.batchEncodingFailed
+            }
+            let k = req.frame.K
+            var u = EdgeScoreUniforms(
+                basePose: req.basePoseCentered,
+                K: SIMD4<Float>(k[0][0], k[1][1], k[2][0], k[2][1]),
+                params: SIMD4<Float>(req.sigma, req.halfPixelNative, 0, 0),
+                dims: SIMD4<UInt32>(
+                    UInt32(count), UInt32(req.sampleCount),
+                    UInt32(req.frame.obsWidth), UInt32(req.frame.obsHeight)
+                ),
+                depthDims: SIMD4<UInt32>(
+                    UInt32(req.frame.depthWidth), UInt32(req.frame.depthHeight), 0, 0
+                )
+            )
+            enc.setTexture(req.frame.yTex, index: 0)
+            enc.setTexture(req.frame.cbcrTex, index: 1)
+            enc.setTexture(depthTex, index: 2)
+            enc.setBuffer(sampleSlice.buffer, offset: sampleSlice.offset, index: 0)
+            enc.setBuffer(poseSlice.buffer, offset: poseSlice.offset, index: 1)
+            enc.setBuffer(statsSlice.buffer, offset: statsSlice.offset, index: 2)
+            enc.setBytes(&u, length: MemoryLayout<EdgeScoreUniforms>.stride, index: 3)
+            let groups = MTLSize(width: (req.sampleCount + 63) / 64, height: count, depth: 1)
+            enc.dispatchThreadgroups(groups, threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+        }
+
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        guard cmd.status == .completed else { throw cmd.error ?? RenderError.commandFailed }
+        recordEdgePolishScores(candidateCount: totalCandidates)
+
+        return statsPointers.map { entry in
+            (0..<entry.count).map { b in
+                let base = b * 4
+                let n = Int(entry.ptr[base])
+                let sum = entry.ptr[base + 1]
+                let denom = max(n, 1)
+                let score = n > 0 ? Float(sum) / (10000.0 * Float(denom)) : 0
+                return EdgePolishScore(edgeScore: score, boundaryPixels: n, scoreSum: sum)
+            }
+        }
+    }
+
+    /// Score candidate poses against the fixed silhouette samples in slot 0 at native RGB resolution.
+    func edgePolishScores(
+        frame: GPUFrameSnapshot,
+        basePoseCentered: simd_float4x4,
+        posesCentered: [simd_float4x4],
+        sampleCount: Int,
+        sigma: Float,
+        halfPixelNative: Float
+    ) throws -> [EdgePolishScore] {
+        try edgePolishScoresBatch(
+            requests: [
+                EdgeScoreViewRequest(
+                    slot: 0,
+                    frame: frame,
+                    basePoseCentered: basePoseCentered,
+                    posesCentered: posesCentered,
+                    sampleCount: sampleCount,
+                    sigma: sigma,
+                    halfPixelNative: halfPixelNative
+                )
+            ]
+        )[0]
+    }
+
+    /// Accumulate coupled 6-DoF IRLS normal-equation systems across one or more resident view
+    /// slots in a single Metal command buffer and compute encoder.
+    func edgeIrlsSystemsBatch(
+        requests: [EdgeIrlsViewRequest]
+    ) throws -> [EdgeNormalSystem] {
+        guard !requests.isEmpty else { return [] }
+        let maxSlot = try Self.validateUniqueSlots(requests.map(\.slot))
+        var groupCounts: [Int] = []
+        groupCounts.reserveCapacity(requests.count)
+        for req in requests {
+            let groupCount = max(
+                1,
+                (req.sampleCount + Self.edgeIrlsThreadgroupSize - 1) / Self.edgeIrlsThreadgroupSize
+            )
+            guard req.sampleCount > 0, groupCount <= Self.edgeIrlsGroupCount,
+                  req.frame.depthTex != nil else {
+                throw RenderError.batchEncodingFailed
+            }
+            groupCounts.append(groupCount)
+        }
+        try ensureMultiViewEdgeCapacity(maxSlot + 1)
+
+        guard let cmd = commandQueue.makeCommandBuffer(),
+              let enc = cmd.makeComputeCommandEncoder() else {
+            throw RenderError.batchEncodingFailed
+        }
+        enc.setComputePipelineState(edgeIrlsPipeline)
+
+        var partialPointers: [UnsafePointer<Float>] = []
+        partialPointers.reserveCapacity(requests.count)
+
+        for (idx, req) in requests.enumerated() {
+            let groupCount = groupCounts[idx]
+            let sampleSlice = try edgeSampleSlice(forSlot: req.slot)
+            let partialSlice = try edgeIrlsPartialSlice(forSlot: req.slot)
+            guard let depthTex = req.frame.depthTex else {
+                enc.endEncoding()
+                throw RenderError.batchEncodingFailed
+            }
+
+            let k = req.frame.K
+            var u = EdgeIrlsUniforms(
+                pose: req.poseCentered,
+                referencePose: req.referencePose,
+                K: SIMD4<Float>(k[0][0], k[1][1], k[2][0], k[2][1]),
+                params: SIMD4<Float>(req.sigma, req.halfPixelNative, req.radiusPx, req.stepPx),
+                robust: SIMD4<Float>(
+                    req.residualScalePx,
+                    SilhouetteEdgePolish.minEdgeScore,
+                    SilhouetteEdgePolish.strongEdgeScore,
+                    req.ambiguityGuardPx
+                ),
+                scales: SIMD4<Float>(
+                    SilhouetteEdgePolish.maxTranslationMeters,
+                    SilhouetteEdgePolish.maxRotationRadians, 0, 0
+                ),
+                dims: SIMD4<UInt32>(
+                    UInt32(req.sampleCount), UInt32(req.frame.obsWidth),
+                    UInt32(req.frame.obsHeight), UInt32(req.gridCount)
+                ),
+                depthDims: SIMD4<UInt32>(
+                    UInt32(req.frame.depthWidth), UInt32(req.frame.depthHeight), 0, 0
+                )
+            )
+            enc.setTexture(req.frame.yTex, index: 0)
+            enc.setTexture(req.frame.cbcrTex, index: 1)
+            enc.setTexture(depthTex, index: 2)
+            enc.setBuffer(sampleSlice.buffer, offset: sampleSlice.offset, index: 0)
+            enc.setBuffer(partialSlice.buffer, offset: partialSlice.offset, index: 1)
+            enc.setBytes(&u, length: MemoryLayout<EdgeIrlsUniforms>.stride, index: 2)
+            enc.dispatchThreadgroups(
+                MTLSize(width: groupCount, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: Self.edgeIrlsThreadgroupSize, height: 1, depth: 1)
+            )
+            partialPointers.append(
+                UnsafePointer(
+                    partialSlice.buffer.contents()
+                        .advanced(by: partialSlice.offset)
+                        .assumingMemoryBound(to: Float.self)
+                )
+            )
+        }
+
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        guard cmd.status == .completed else { throw cmd.error ?? RenderError.commandFailed }
+        recordEdgePolishIrls(viewCount: requests.count)
+
+        return (0..<requests.count).map { idx in
+            Self.reduceEdgeIrlsPartials(partials: partialPointers[idx], groupCount: groupCounts[idx])
+        }
+    }
+
+    /// Accumulate one coupled 6-DoF IRLS normal-equation system over the fixed edge samples in slot 0.
+    func edgeIrlsSystem(
+        frame: GPUFrameSnapshot,
+        poseCentered: simd_float4x4,
+        referencePose: simd_float4x4,
+        sampleCount: Int,
+        sigma: Float,
+        halfPixelNative: Float,
+        radiusPx: Float,
+        stepPx: Float,
+        gridCount: Int,
+        residualScalePx: Float,
+        ambiguityGuardPx: Float
+    ) throws -> EdgeNormalSystem {
+        try edgeIrlsSystemsBatch(
+            requests: [
+                EdgeIrlsViewRequest(
+                    slot: 0,
+                    frame: frame,
+                    poseCentered: poseCentered,
+                    referencePose: referencePose,
+                    sampleCount: sampleCount,
+                    sigma: sigma,
+                    halfPixelNative: halfPixelNative,
+                    radiusPx: radiusPx,
+                    stepPx: stepPx,
+                    gridCount: gridCount,
+                    residualScalePx: residualScalePx,
+                    ambiguityGuardPx: ambiguityGuardPx
+                )
+            ]
+        )[0]
+    }
+
     /// Coupled 6-DoF Levenberg-Marquardt edge polish maximizing the high-resolution oriented RGB
     /// silhouette edge objective around the RefineNet winner. No CoreML is required here; the
     /// engine still runs the exact standard rerank + ScoreNet guard before accepting this pose.
@@ -314,6 +522,9 @@ extension MetalCropRenderer {
         basePoseCentered: simd_float4x4,
         cropRatio: Float = SilhouetteEdgePolish.cropRatio
     ) throws -> SilhouetteEdgePolishSearchResult {
+        let startDiag = edgePolishDiagnostics
+        defer { recordLastEdgePolishDiagnostics(since: startDiag) }
+
         guard SilhouetteEdgePolish.isFinite(basePoseCentered) else {
             return SilhouetteEdgePolishSearchResult(
                 poseCentered: basePoseCentered, baseEdgeScore: 0, polishedEdgeScore: 0, moved: false
@@ -361,48 +572,31 @@ extension MetalCropRenderer {
                       system.weightSum > 1e-6 else { break }
                 let rotationFraction = SilhouetteEdgePolish.rotationAngle(basePoseCentered, current)
                     / SilhouetteEdgePolish.maxRotationRadians
-                var accepted = false
-                var trialLambda = lambda
-                for _ in 0..<SilhouetteEdgePolish.maxBacktracks {
-                    guard let step = SilhouetteEdgePolish.levMarStep(
-                        system: system, lambda: trialLambda, rotationFraction: rotationFraction
-                    ) else {
-                        trialLambda = min(trialLambda * SilhouetteEdgePolish.lambdaIncrease, SilhouetteEdgePolish.maxLambda)
-                        continue
-                    }
-                    var stepNorm = 0.0
-                    for v in step { stepNorm += v * v }
-                    stepNorm = sqrt(stepNorm)
-                    if stepNorm < SilhouetteEdgePolish.minScaledStepNorm {
-                        break
-                    }
-                    guard let candidate = SilhouetteEdgePolish.candidatePose(
-                        base: basePoseCentered, current: current, scaledStep: step
-                    ) else {
-                        trialLambda = min(trialLambda * SilhouetteEdgePolish.lambdaIncrease, SilhouetteEdgePolish.maxLambda)
-                        continue
-                    }
-                    if SilhouetteEdgePolish.translationDistance(current, candidate) < 1e-7,
-                       SilhouetteEdgePolish.rotationAngle(current, candidate) < 1e-7 {
-                        trialLambda = min(trialLambda * SilhouetteEdgePolish.lambdaIncrease, SilhouetteEdgePolish.maxLambda)
-                        continue
-                    }
-                    let candidateScore = try edgePolishScores(
-                        frame: frame, basePoseCentered: referencePose, posesCentered: [candidate],
-                        sampleCount: sampleCount, sigma: sigma, halfPixelNative: halfPixelNative
-                    )[0].edgeScore
-                    if candidateScore > currentScore + SilhouetteEdgePolish.minScoreImprovement {
-                        current = candidate
-                        currentScore = candidateScore
-                        moved = true
-                        accepted = true
-                        lambda = max(trialLambda * SilhouetteEdgePolish.lambdaDecrease, SilhouetteEdgePolish.minLambda)
-                        break
-                    }
-                    trialLambda = min(trialLambda * SilhouetteEdgePolish.lambdaIncrease, SilhouetteEdgePolish.maxLambda)
-                    if trialLambda >= SilhouetteEdgePolish.maxLambda { break }
-                }
-                if !accepted { break }
+                let candidates = SilhouetteEdgePolish.backtrackCandidates(
+                    system: system,
+                    base: basePoseCentered,
+                    current: current,
+                    lambda: lambda,
+                    rotationFraction: rotationFraction
+                )
+                guard !candidates.isEmpty else { break }
+                let candidateScores = try edgePolishScores(
+                    frame: frame,
+                    basePoseCentered: referencePose,
+                    posesCentered: candidates.map(\.pose),
+                    sampleCount: sampleCount,
+                    sigma: sigma,
+                    halfPixelNative: halfPixelNative
+                ).map(\.edgeScore)
+                guard let selected = SilhouetteEdgePolish.selectAcceptedCandidate(
+                    candidates: candidates,
+                    scores: candidateScores,
+                    currentScore: currentScore
+                ) else { break }
+                current = selected.pose
+                currentScore = selected.score
+                moved = true
+                lambda = selected.nextLambda
             }
 
             // Refresh the high-resolution contour once after a significant rotation so newly

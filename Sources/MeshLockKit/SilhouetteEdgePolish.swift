@@ -364,6 +364,86 @@ enum SilhouetteEdgePolish {
         )
     }
 
+    /// Precomputed Levenberg-Marquardt damping candidate ready for batched GPU scoring.
+    struct LMBacktrackCandidate: Sendable {
+        let pose: simd_float4x4
+        let trialLambda: Double
+    }
+
+    /// Selected Levenberg-Marquardt backtrack candidate and updated damping factor.
+    struct LMBacktrackSelection: Sendable {
+        let pose: simd_float4x4
+        let score: Float
+        let nextLambda: Double
+        let candidateIndex: Int
+    }
+
+    /// Precompute all valid LM backtrack damping candidates for one iteration on the CPU.
+    /// Produces the exact same ordered candidate sequence as sequential backtracking.
+    static func backtrackCandidates(
+        system: EdgeNormalSystem,
+        base: simd_float4x4,
+        current: simd_float4x4,
+        lambda: Double,
+        rotationFraction: Float
+    ) -> [LMBacktrackCandidate] {
+        var candidates: [LMBacktrackCandidate] = []
+        candidates.reserveCapacity(maxBacktracks)
+        var trialLambda = lambda
+        for _ in 0..<maxBacktracks {
+            guard let step = levMarStep(
+                system: system, lambda: trialLambda, rotationFraction: rotationFraction
+            ) else {
+                trialLambda = min(trialLambda * lambdaIncrease, maxLambda)
+                continue
+            }
+            var stepNorm = 0.0
+            for v in step { stepNorm += v * v }
+            stepNorm = sqrt(stepNorm)
+            if stepNorm < minScaledStepNorm {
+                break
+            }
+            guard let candidate = candidatePose(
+                base: base, current: current, scaledStep: step
+            ) else {
+                trialLambda = min(trialLambda * lambdaIncrease, maxLambda)
+                continue
+            }
+            if translationDistance(current, candidate) < 1e-7,
+               rotationAngle(current, candidate) < 1e-7 {
+                trialLambda = min(trialLambda * lambdaIncrease, maxLambda)
+                continue
+            }
+            candidates.append(LMBacktrackCandidate(pose: candidate, trialLambda: trialLambda))
+            trialLambda = min(trialLambda * lambdaIncrease, maxLambda)
+            if trialLambda >= maxLambda { break }
+        }
+        return candidates
+    }
+
+    /// Select the first scored backtrack candidate in order that improves on `currentScore`
+    /// by at least `minScoreImprovement`, matching sequential LM acceptance semantics.
+    static func selectAcceptedCandidate(
+        candidates: [LMBacktrackCandidate],
+        scores: [Float],
+        currentScore: Float
+    ) -> LMBacktrackSelection? {
+        let count = min(candidates.count, scores.count)
+        for index in 0..<count {
+            let candidateScore = scores[index]
+            if candidateScore > currentScore + minScoreImprovement {
+                let nextLambda = max(candidates[index].trialLambda * lambdaDecrease, minLambda)
+                return LMBacktrackSelection(
+                    pose: candidates[index].pose,
+                    score: candidateScore,
+                    nextLambda: nextLambda,
+                    candidateIndex: index
+                )
+            }
+        }
+        return nil
+    }
+
     // MARK: - Multi-view normal-system adjoint transform
 
     /// Transform an `EdgeNormalSystem` accumulated in another view's scaled
