@@ -19,6 +19,7 @@ import tempfile
 import types
 import unittest
 from unittest.mock import patch
+import zipfile
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -279,6 +280,49 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(parameters["out_name"].default, "DINOv2Small.mlpackage")
         self.assertEqual(parameters["backbone_name"].default, "dinov2_vits14_reg")
 
+    def test_dinov2_pinned_release_metadata(self):
+        self.assertEqual(dino.PINNED["repository"], "facebookresearch/dinov2")
+        self.assertRegex(dino.PINNED["revision"], r"^[0-9a-f]{40}$")
+        self.assertIn("{revision}", dino.PINNED["archive_url_template"])
+        self.assertRegex(dino.PINNED["archive"]["sha256"], r"^[0-9a-f]{64}$")
+        self.assertGreater(dino.PINNED["archive"]["size"], 0)
+
+        seen_digests = set()
+        for backbone in dino.BACKBONE_CHOICES:
+            with self.subTest(backbone=backbone):
+                entry = dino.PINNED["weights"][backbone]
+                self.assertRegex(entry["sha256"], r"^[0-9a-f]{64}$")
+                self.assertGreater(entry["size"], 0)
+                self.assertTrue(entry["filename"].endswith(".pth"))
+                self.assertTrue(entry["url"].startswith("https://"))
+                seen_digests.add(entry["sha256"])
+        self.assertEqual(len(seen_digests), len(dino.BACKBONE_CHOICES))
+
+        source = (SCRIPT_DIR / "export_dinov2_coreml.py").read_text()
+        self.assertNotIn("trust_repo=True", source)
+
+    def test_dinov2_verified_digest_rejects_modified_digest_and_size(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "weights.pth"
+            payload = b"synthetic dinov2 weights"
+            path.write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+
+            self.assertEqual(
+                dino.verified_digest(path, digest, len(payload)),
+                digest,
+            )
+
+            # Same size, different contents (SHA-256 mismatch)
+            path.write_bytes(b"x" * len(payload))
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                dino.verified_digest(path, digest, len(payload))
+
+            # Different size
+            path.write_bytes(payload + b"!")
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                dino.verified_digest(path, digest, len(payload))
+
     def test_export_models_build_commands(self):
         import argparse
 
@@ -376,6 +420,249 @@ class ExportScriptRecoveryTests(unittest.TestCase):
                     with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
                         dino.main([flag, value])
                     self.assertEqual(ctx.exception.code, 2)
+
+    def _make_synthetic_dinov2_archive(self, revision: str) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(f"dinov2-{revision}/hubconf.py", "# synthetic hubconf\n")
+        return buf.getvalue()
+
+    def test_dinov2_load_pinned_backbone_verifies_archive_and_weights_offline(self):
+        revision = dino.PINNED["revision"]
+        archive_bytes = self._make_synthetic_dinov2_archive(revision)
+        archive_digest = hashlib.sha256(archive_bytes).hexdigest()
+        weight_bytes = b"synthetic pinned dinov2 checkpoint"
+        weight_digest = hashlib.sha256(weight_bytes).hexdigest()
+
+        hub_calls = []
+        load_calls = []
+        loaded_state = []
+        eval_called = []
+
+        class FakeBackbone:
+            def load_state_dict(self, state, strict=True):
+                loaded_state.append((state, strict))
+
+            def eval(self):
+                eval_called.append(True)
+                return self
+
+        fake_backbone = FakeBackbone()
+
+        def fake_hub_load(repo_or_dir, model, **kwargs):
+            hub_calls.append((repo_or_dir, model, kwargs))
+            self.assertTrue((Path(repo_or_dir) / "hubconf.py").is_file())
+            return fake_backbone
+
+        def fake_torch_load(path, **kwargs):
+            load_calls.append((Path(path), kwargs))
+            return {"weight": 1}
+
+        fake_torch = types.SimpleNamespace(
+            hub=types.SimpleNamespace(load=fake_hub_load),
+            load=fake_torch_load,
+        )
+
+        def fake_urlretrieve(url, destination):
+            if url.endswith(".zip"):
+                Path(destination).write_bytes(archive_bytes)
+            else:
+                Path(destination).write_bytes(weight_bytes)
+
+        patched_pinned = {
+            **dino.PINNED,
+            "archive": {"sha256": archive_digest, "size": len(archive_bytes)},
+            "weights": {
+                "dinov2_vits14_reg": {
+                    **dino.PINNED["weights"]["dinov2_vits14_reg"],
+                    "sha256": weight_digest,
+                    "size": len(weight_bytes),
+                }
+            },
+        }
+        with patch.object(dino, "PINNED", patched_pinned), patch.object(
+            dino, "urlretrieve", side_effect=fake_urlretrieve
+        ), patch.object(dino, "torch", fake_torch), patch.object(dino, "_HAS_TORCH", True):
+            backbone, got_archive_digest, got_weight_digest = dino.load_pinned_backbone(
+                "dinov2_vits14_reg"
+            )
+
+        self.assertIs(backbone, fake_backbone)
+        self.assertEqual(got_archive_digest, archive_digest)
+        self.assertEqual(got_weight_digest, weight_digest)
+        self.assertEqual(len(hub_calls), 1)
+        self.assertEqual(hub_calls[0][1], "dinov2_vits14_reg")
+        self.assertEqual(hub_calls[0][2], {"source": "local", "pretrained": False})
+        self.assertNotIn("trust_repo", hub_calls[0][2])
+        self.assertEqual(len(load_calls), 1)
+        self.assertEqual(load_calls[0][1], {"map_location": "cpu", "weights_only": True})
+        self.assertEqual(loaded_state, [({"weight": 1}, True)])
+        self.assertEqual(eval_called, [True])
+
+    def test_dinov2_load_pinned_backbone_rejects_tampered_archive_and_weights(self):
+        revision = dino.PINNED["revision"]
+        archive_bytes = self._make_synthetic_dinov2_archive(revision)
+        archive_digest = hashlib.sha256(archive_bytes).hexdigest()
+        weight_bytes = b"synthetic pinned dinov2 checkpoint"
+        weight_digest = hashlib.sha256(weight_bytes).hexdigest()
+
+        patched_pinned = {
+            **dino.PINNED,
+            "archive": {"sha256": archive_digest, "size": len(archive_bytes)},
+            "weights": {
+                "dinov2_vits14": {
+                    **dino.PINNED["weights"]["dinov2_vits14"],
+                    "sha256": weight_digest,
+                    "size": len(weight_bytes),
+                }
+            },
+        }
+
+        cases = [
+            ("archive_bad_digest", b"x" * len(archive_bytes), weight_bytes, "source archive"),
+            ("archive_bad_size", archive_bytes + b"extra", weight_bytes, "source archive"),
+            ("weights_bad_digest", archive_bytes, b"y" * len(weight_bytes), "weights"),
+            ("weights_bad_size", archive_bytes, weight_bytes + b"extra", "weights"),
+        ]
+        for name, served_archive, served_weights, expected_msg in cases:
+            with self.subTest(case=name):
+                hub_called = []
+                torch_load_called = []
+                fake_torch = types.SimpleNamespace(
+                    hub=types.SimpleNamespace(load=lambda *a, **kw: hub_called.append((a, kw))),
+                    load=lambda *a, **kw: torch_load_called.append((a, kw)),
+                )
+
+                def fake_urlretrieve(url, destination, _a=served_archive, _w=served_weights):
+                    Path(destination).write_bytes(_a if url.endswith(".zip") else _w)
+
+                with patch.object(dino, "PINNED", patched_pinned), patch.object(
+                    dino, "urlretrieve", side_effect=fake_urlretrieve
+                ), patch.object(dino, "torch", fake_torch), patch.object(
+                    dino, "_HAS_TORCH", True
+                ):
+                    with self.assertRaisesRegex(ValueError, expected_msg):
+                        dino.load_pinned_backbone("dinov2_vits14")
+
+                self.assertEqual(hub_called, [])
+                self.assertEqual(torch_load_called, [])
+
+    def test_dinov2_extract_verified_archive_rejects_path_traversal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "evil.zip"
+            with zipfile.ZipFile(archive, "w") as zf:
+                zf.writestr("../escape.py", "print('pwned')\n")
+            with self.assertRaisesRegex(ValueError, "path traversal"):
+                dino._extract_verified_archive(archive, Path(directory) / "out")
+
+    def test_dinov2_export_records_pinned_provenance_metadata(self):
+        class FakeTensor:
+            def __sub__(self, other):
+                return self
+
+            def __truediv__(self, other):
+                return self
+
+            def view(self, *shape):
+                return self
+
+            def abs(self):
+                return self
+
+            def max(self):
+                return self
+
+            def item(self):
+                return 0.0
+
+        class FakeNoGrad:
+            def __enter__(self):
+                return None
+
+            def __exit__(self, *args):
+                return False
+
+        class FakeBackbone:
+            def forward_features(self, x):
+                return {"x_norm_patchtokens": FakeTensor(), "x_norm_clstoken": FakeTensor()}
+
+        class FakeWrapper:
+            def __init__(self, backbone, img_h, img_w):
+                pass
+
+            def eval(self):
+                return self
+
+            def __call__(self, x):
+                return FakeTensor(), FakeTensor()
+
+        saved_models = []
+
+        class FakeMLModel:
+            def __init__(self):
+                self.author = ""
+                self.license = ""
+                self.short_description = ""
+                self.user_defined_metadata = {}
+                self.saved_to = None
+
+            def save(self, path):
+                self.saved_to = path
+                Path(path).mkdir(parents=True, exist_ok=True)
+                saved_models.append(self)
+
+        fake_torch = types.SimpleNamespace(
+            float32="float32",
+            rand=lambda *a, **kw: FakeTensor(),
+            tensor=lambda *a, **kw: FakeTensor(),
+            no_grad=lambda: FakeNoGrad(),
+            jit=types.SimpleNamespace(trace=lambda model, inputs: "traced"),
+        )
+        fake_F = types.SimpleNamespace(normalize=lambda x, dim=-1: x)
+        fake_ct = types.SimpleNamespace(
+            convert=lambda *a, **kw: FakeMLModel(),
+            TensorType=lambda **kw: kw,
+            target=types.SimpleNamespace(iOS17="iOS17"),
+            precision=types.SimpleNamespace(FLOAT16="FLOAT16"),
+        )
+        fake_np = types.SimpleNamespace(float32="float32")
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            dino, "_HAS_TORCH", True
+        ), patch.object(dino, "torch", fake_torch), patch.object(
+            dino, "F", fake_F
+        ), patch.object(
+            dino, "DINOv2SmallCoreML", FakeWrapper
+        ), patch.object(
+            dino,
+            "load_pinned_backbone",
+            return_value=(FakeBackbone(), "archive-digest-fixture", "weight-digest-fixture"),
+        ), patch.dict(
+            sys.modules, {"coremltools": fake_ct, "numpy": fake_np}
+        ), redirect_stdout(
+            io.StringIO()
+        ):
+            out_path = dino.export_dinov2(
+                img_h=224,
+                img_w=224,
+                out_name="DINOv2Small.mlpackage",
+                backbone_name="dinov2_vits14_reg",
+                out_dir=Path(directory),
+                skip_verify=True,
+            )
+
+        self.assertEqual(out_path, Path(directory) / "DINOv2Small.mlpackage")
+        self.assertEqual(len(saved_models), 1)
+        metadata = saved_models[0].user_defined_metadata
+        self.assertEqual(metadata["source_repo"], dino.PINNED["repository"])
+        self.assertEqual(metadata["source_revision"], dino.PINNED["revision"])
+        self.assertEqual(metadata["source_archive_sha256"], "archive-digest-fixture")
+        self.assertEqual(metadata["source_sha256"], "weight-digest-fixture")
+        self.assertEqual(metadata["dinov2_backbone"], "dinov2_vits14_reg")
+        self.assertEqual(
+            metadata["dinov2_checkpoint"],
+            dino.PINNED["weights"]["dinov2_vits14_reg"]["filename"],
+        )
 
 
 @unittest.skipUnless(_has_modules("onnx"), "requires ONNX")
