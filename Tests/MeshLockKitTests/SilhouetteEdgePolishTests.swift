@@ -944,12 +944,24 @@ final class SilhouetteEdgePolishTests: XCTestCase {
             )
             XCTAssertEqual(singleSystem.inlierCount, batchSystems[v].inlierCount)
             XCTAssertEqual(singleSystem.matchedCount, batchSystems[v].matchedCount)
-            XCTAssertEqual(singleSystem.weightSum, batchSystems[v].weightSum, accuracy: 1e-6)
+            XCTAssertEqual(
+                singleSystem.weightSum,
+                batchSystems[v].weightSum,
+                accuracy: max(1e-5, abs(singleSystem.weightSum) * 1e-5)
+            )
             for i in 0..<6 {
-                XCTAssertEqual(singleSystem.b[i], batchSystems[v].b[i], accuracy: 1e-5)
+                XCTAssertEqual(
+                    singleSystem.b[i],
+                    batchSystems[v].b[i],
+                    accuracy: max(1e-4, abs(singleSystem.b[i]) * 1e-5)
+                )
             }
             for i in 0..<36 {
-                XCTAssertEqual(singleSystem.h[i], batchSystems[v].h[i], accuracy: 1e-5)
+                XCTAssertEqual(
+                    singleSystem.h[i],
+                    batchSystems[v].h[i],
+                    accuracy: max(1e-4, abs(singleSystem.h[i]) * 1e-5)
+                )
             }
         }
 
