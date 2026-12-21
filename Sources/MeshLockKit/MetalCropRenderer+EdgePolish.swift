@@ -359,50 +359,23 @@ extension MetalCropRenderer {
                 )
                 guard system.inlierCount >= SilhouetteEdgePolish.minInliers,
                       system.weightSum > 1e-6 else { break }
-                let rotationFraction = SilhouetteEdgePolish.rotationAngle(basePoseCentered, current)
-                    / SilhouetteEdgePolish.maxRotationRadians
-                var accepted = false
-                var trialLambda = lambda
-                for _ in 0..<SilhouetteEdgePolish.maxBacktracks {
-                    guard let step = SilhouetteEdgePolish.levMarStep(
-                        system: system, lambda: trialLambda, rotationFraction: rotationFraction
-                    ) else {
-                        trialLambda = min(trialLambda * SilhouetteEdgePolish.lambdaIncrease, SilhouetteEdgePolish.maxLambda)
-                        continue
+                guard let stepResult = try SilhouetteEdgePolish.backtrackStep(
+                    base: basePoseCentered,
+                    current: current,
+                    currentScore: currentScore,
+                    system: system,
+                    lambda: lambda,
+                    scoreCandidate: { candidate in
+                        try edgePolishScores(
+                            frame: frame, basePoseCentered: referencePose, posesCentered: [candidate],
+                            sampleCount: sampleCount, sigma: sigma, halfPixelNative: halfPixelNative
+                        )[0].edgeScore
                     }
-                    var stepNorm = 0.0
-                    for v in step { stepNorm += v * v }
-                    stepNorm = sqrt(stepNorm)
-                    if stepNorm < SilhouetteEdgePolish.minScaledStepNorm {
-                        break
-                    }
-                    guard let candidate = SilhouetteEdgePolish.candidatePose(
-                        base: basePoseCentered, current: current, scaledStep: step
-                    ) else {
-                        trialLambda = min(trialLambda * SilhouetteEdgePolish.lambdaIncrease, SilhouetteEdgePolish.maxLambda)
-                        continue
-                    }
-                    if SilhouetteEdgePolish.translationDistance(current, candidate) < 1e-7,
-                       SilhouetteEdgePolish.rotationAngle(current, candidate) < 1e-7 {
-                        trialLambda = min(trialLambda * SilhouetteEdgePolish.lambdaIncrease, SilhouetteEdgePolish.maxLambda)
-                        continue
-                    }
-                    let candidateScore = try edgePolishScores(
-                        frame: frame, basePoseCentered: referencePose, posesCentered: [candidate],
-                        sampleCount: sampleCount, sigma: sigma, halfPixelNative: halfPixelNative
-                    )[0].edgeScore
-                    if candidateScore > currentScore + SilhouetteEdgePolish.minScoreImprovement {
-                        current = candidate
-                        currentScore = candidateScore
-                        moved = true
-                        accepted = true
-                        lambda = max(trialLambda * SilhouetteEdgePolish.lambdaDecrease, SilhouetteEdgePolish.minLambda)
-                        break
-                    }
-                    trialLambda = min(trialLambda * SilhouetteEdgePolish.lambdaIncrease, SilhouetteEdgePolish.maxLambda)
-                    if trialLambda >= SilhouetteEdgePolish.maxLambda { break }
-                }
-                if !accepted { break }
+                ) else { break }
+                current = stepResult.pose
+                currentScore = stepResult.score
+                lambda = stepResult.lambda
+                moved = true
             }
 
             // Refresh the high-resolution contour once after a significant rotation so newly
@@ -443,8 +416,9 @@ extension MetalCropRenderer {
         )
         let baseScore = verify[0].edgeScore
         let polishedScore = verify[1].edgeScore
-        let movedFinal = moved && (SilhouetteEdgePolish.translationDistance(basePoseCentered, current) > 1e-6
-            || SilhouetteEdgePolish.rotationAngle(basePoseCentered, current) > 1e-5)
+        let movedFinal = SilhouetteEdgePolish.hasMeaningfulMovement(
+            base: basePoseCentered, current: current, moved: moved
+        )
         return SilhouetteEdgePolishSearchResult(
             poseCentered: current,
             baseEdgeScore: baseScore,

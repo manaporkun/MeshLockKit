@@ -364,6 +364,72 @@ enum SilhouetteEdgePolish {
         )
     }
 
+    /// Accepted trial step returned by `backtrackStep`.
+    struct BacktrackStepResult: Sendable {
+        let pose: simd_float4x4
+        let score: Float
+        let lambda: Double
+    }
+
+    /// Execute one Levenberg-Marquardt backtracking search over `0..<maxBacktracks` trial dampings.
+    /// Returns the accepted pose, score, and decreased damping `lambda`, or `nil` when no trial
+    /// step improves the objective beyond `minScoreImprovement`.
+    static func backtrackStep(
+        base: simd_float4x4,
+        current: simd_float4x4,
+        currentScore: Float,
+        system: EdgeNormalSystem,
+        lambda: Double,
+        scoreCandidate: (simd_float4x4) throws -> Float
+    ) rethrows -> BacktrackStepResult? {
+        let rotationFraction = rotationAngle(base, current) / maxRotationRadians
+        var trialLambda = lambda
+        for _ in 0..<maxBacktracks {
+            guard let step = levMarStep(
+                system: system, lambda: trialLambda, rotationFraction: rotationFraction
+            ) else {
+                trialLambda = min(trialLambda * lambdaIncrease, maxLambda)
+                continue
+            }
+            var stepNorm = 0.0
+            for value in step { stepNorm += value * value }
+            stepNorm = sqrt(stepNorm)
+            if stepNorm < minScaledStepNorm { break }
+            guard let candidate = candidatePose(
+                base: base, current: current, scaledStep: step
+            ) else {
+                trialLambda = min(trialLambda * lambdaIncrease, maxLambda)
+                continue
+            }
+            if translationDistance(current, candidate) < 1e-7,
+               rotationAngle(current, candidate) < 1e-7 {
+                trialLambda = min(trialLambda * lambdaIncrease, maxLambda)
+                continue
+            }
+            let candidateScore = try scoreCandidate(candidate)
+            if candidateScore > currentScore + minScoreImprovement {
+                return BacktrackStepResult(
+                    pose: candidate,
+                    score: candidateScore,
+                    lambda: max(trialLambda * lambdaDecrease, minLambda)
+                )
+            }
+            trialLambda = min(trialLambda * lambdaIncrease, maxLambda)
+            if trialLambda >= maxLambda { break }
+        }
+        return nil
+    }
+
+    /// Final movement gate verifying that at least one step was accepted and the net displacement
+    /// from `base` exceeds the numerical noise floor.
+    static func hasMeaningfulMovement(
+        base: simd_float4x4,
+        current: simd_float4x4,
+        moved: Bool
+    ) -> Bool {
+        moved && (translationDistance(base, current) > 1e-6 || rotationAngle(base, current) > 1e-5)
+    }
+
     // MARK: - Multi-view normal-system adjoint transform
 
     /// Transform an `EdgeNormalSystem` accumulated in another view's scaled

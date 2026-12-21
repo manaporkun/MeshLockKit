@@ -409,6 +409,192 @@ final class SilhouetteEdgePolishTests: XCTestCase {
         XCTAssertFalse(SilhouetteEdgePolish.isPlausible(score: -20.0, comp: goodComp, poseCentered: nonFinite))
     }
 
+    private func diagonalNormalSystem(hDiag: Double = 10.0, b0: Double) -> EdgeNormalSystem {
+        var h = [Double](repeating: 0, count: 36)
+        for i in 0..<6 { h[i * 6 + i] = hDiag }
+        var b = [Double](repeating: 0, count: 6)
+        b[0] = b0
+        return EdgeNormalSystem(
+            h: h, b: b, weightSum: 100.0, inlierCount: 64, matchedCount: 64, weightedResidual: 1.0
+        )
+    }
+
+    func testBacktrackStepAcceptsImprovingTrialAndDecreasesLambda() throws {
+        let base = pose()
+        let system = diagonalNormalSystem(b0: 5.0)
+        var evalCount = 0
+        let result = try XCTUnwrap(SilhouetteEdgePolish.backtrackStep(
+            base: base,
+            current: base,
+            currentScore: 0.40,
+            system: system,
+            lambda: 1e-2,
+            scoreCandidate: { _ in
+                evalCount += 1
+                return 0.50
+            }
+        ))
+        XCTAssertEqual(evalCount, 1)
+        XCTAssertEqual(result.score, 0.50, accuracy: 1e-6)
+        XCTAssertEqual(result.lambda, 1e-2 * SilhouetteEdgePolish.lambdaDecrease, accuracy: 1e-12)
+        XCTAssertGreaterThan(SilhouetteEdgePolish.translationDistance(base, result.pose), 0.002)
+
+        // Decreased lambda clamps at minLambda.
+        let clamped = try XCTUnwrap(SilhouetteEdgePolish.backtrackStep(
+            base: base,
+            current: base,
+            currentScore: 0.40,
+            system: system,
+            lambda: SilhouetteEdgePolish.minLambda,
+            scoreCandidate: { _ in 0.50 }
+        ))
+        XCTAssertEqual(clamped.lambda, SilhouetteEdgePolish.minLambda, accuracy: 1e-15)
+    }
+
+    func testBacktrackStepIncreasesLambdaOnRejectedTrialsBeforeAccepting() throws {
+        let base = pose()
+        let system = diagonalNormalSystem(b0: 5.0)
+        var trialDistances: [Float] = []
+        let trialScores: [Float] = [
+            0.40,
+            0.40 + SilhouetteEdgePolish.minScoreImprovement * 0.5,
+            0.45,
+        ]
+        let result = try XCTUnwrap(SilhouetteEdgePolish.backtrackStep(
+            base: base,
+            current: base,
+            currentScore: 0.40,
+            system: system,
+            lambda: 1e-3,
+            scoreCandidate: { candidate in
+                let idx = trialDistances.count
+                trialDistances.append(SilhouetteEdgePolish.translationDistance(base, candidate))
+                return trialScores[idx]
+            }
+        ))
+        XCTAssertEqual(trialDistances.count, 3)
+        XCTAssertGreaterThan(trialDistances[0], trialDistances[1])
+        XCTAssertGreaterThan(trialDistances[1], trialDistances[2])
+        XCTAssertEqual(result.score, 0.45, accuracy: 1e-6)
+        // Two rejections increase lambda from 1e-3 -> 1e-2 -> 1e-1; acceptance scales by lambdaDecrease.
+        XCTAssertEqual(result.lambda, 1e-1 * SilhouetteEdgePolish.lambdaDecrease, accuracy: 1e-12)
+
+        // Rejecting all maxBacktracks trials returns nil.
+        var rejectedCount = 0
+        let none = SilhouetteEdgePolish.backtrackStep(
+            base: base,
+            current: base,
+            currentScore: 0.40,
+            system: system,
+            lambda: 1e-3,
+            scoreCandidate: { _ in
+                rejectedCount += 1
+                return 0.40
+            }
+        )
+        XCTAssertNil(none)
+        XCTAssertEqual(rejectedCount, SilhouetteEdgePolish.maxBacktracks)
+    }
+
+    func testBacktrackStepTerminatesEarlyAtMaxLambda() {
+        let base = pose()
+        // Large RHS ensures stepNorm remains above minScaledStepNorm even at high lambda.
+        let system = diagonalNormalSystem(b0: 1e6)
+        var evalCount = 0
+        let startLambda = SilhouetteEdgePolish.maxLambda / SilhouetteEdgePolish.lambdaIncrease
+        let result = SilhouetteEdgePolish.backtrackStep(
+            base: base,
+            current: base,
+            currentScore: 0.40,
+            system: system,
+            lambda: startLambda,
+            scoreCandidate: { _ in
+                evalCount += 1
+                return 0.40
+            }
+        )
+        XCTAssertNil(result)
+        XCTAssertEqual(evalCount, 1)
+    }
+
+    func testBacktrackStepBreaksEarlyOnSmallScaledStepNorm() {
+        let base = pose()
+        // step[0] ~= 0.005 / (10 * 1.001) ~= 5e-4 < minScaledStepNorm (2e-3).
+        let system = diagonalNormalSystem(b0: 0.005)
+        var evalCount = 0
+        let result = SilhouetteEdgePolish.backtrackStep(
+            base: base,
+            current: base,
+            currentScore: 0.40,
+            system: system,
+            lambda: 1e-3,
+            scoreCandidate: { _ in
+                evalCount += 1
+                return 0.99
+            }
+        )
+        XCTAssertNil(result)
+        XCTAssertEqual(evalCount, 0)
+    }
+
+    func testBacktrackStepRejectsTinyDeltaAtClampBoundary() {
+        let base = pose()
+        // Current pose is already saturated at the +x translation clamp bound; a +x step clamps back
+        // to current within < 1e-7 m and < 1e-7 rad and must be skipped without scoring.
+        let clampedCurrent = pose(tx: SilhouetteEdgePolish.maxTranslationMeters)
+        let system = diagonalNormalSystem(b0: 5.0)
+        var evalCount = 0
+        let result = SilhouetteEdgePolish.backtrackStep(
+            base: base,
+            current: clampedCurrent,
+            currentScore: 0.40,
+            system: system,
+            lambda: 1e-3,
+            scoreCandidate: { _ in
+                evalCount += 1
+                return 0.99
+            }
+        )
+        XCTAssertNil(result)
+        XCTAssertEqual(evalCount, 0)
+    }
+
+    func testBacktrackStepPropagatesScoringErrors() {
+        enum MockScoringError: Error, Equatable {
+            case gpuFailure
+        }
+        let base = pose()
+        let system = diagonalNormalSystem(b0: 5.0)
+        XCTAssertThrowsError(try SilhouetteEdgePolish.backtrackStep(
+            base: base,
+            current: base,
+            currentScore: 0.40,
+            system: system,
+            lambda: 1e-3,
+            scoreCandidate: { _ in throw MockScoringError.gpuFailure }
+        )) { error in
+            XCTAssertEqual(error as? MockScoringError, .gpuFailure)
+        }
+    }
+
+    func testHasMeaningfulMovementGatesTranslationAndRotationThresholds() {
+        let base = pose()
+        let largeMove = pose(tx: 0.003, yawDeg: 2.0)
+        // moved == false always returns false even if poses differ.
+        XCTAssertFalse(SilhouetteEdgePolish.hasMeaningfulMovement(base: base, current: largeMove, moved: false))
+        // Identical pose returns false even when moved == true.
+        XCTAssertFalse(SilhouetteEdgePolish.hasMeaningfulMovement(base: base, current: base, moved: true))
+        // Sub-threshold translation (< 1e-6 m) and rotation (< 1e-5 rad) return false.
+        let tinyNoise = pose(tx: 5e-7, yawDeg: 5e-6 * 180 / .pi)
+        XCTAssertFalse(SilhouetteEdgePolish.hasMeaningfulMovement(base: base, current: tinyNoise, moved: true))
+        // Translation strictly above 1e-6 m passes.
+        let transOnly = pose(tx: 2e-6)
+        XCTAssertTrue(SilhouetteEdgePolish.hasMeaningfulMovement(base: base, current: transOnly, moved: true))
+        // Rotation strictly above 1e-5 rad passes.
+        let rotOnly = pose(yawDeg: 0.1)
+        XCTAssertTrue(SilhouetteEdgePolish.hasMeaningfulMovement(base: base, current: rotOnly, moved: true))
+    }
+
     func testSyntheticShiftedPoseMovesTowardTruth() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         let renderer = try MetalCropRenderer(device: device, size: 160, maxBatch: 1)

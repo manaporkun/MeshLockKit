@@ -123,64 +123,22 @@ extension FoundationPoseEngine {
                 }
                 guard !transformedSystems.isEmpty else { break }
                 let totalSystem = SilhouetteEdgePolish.sumNormalSystems(transformedSystems)
-                let rotationFraction = SilhouetteEdgePolish.rotationAngle(
-                    basePoseCentered, current0
-                ) / SilhouetteEdgePolish.maxRotationRadians
-                var accepted = false
-                var trialLambda = lambda
-                for _ in 0..<SilhouetteEdgePolish.maxBacktracks {
-                    guard let step = SilhouetteEdgePolish.levMarStep(
-                        system: totalSystem, lambda: trialLambda,
-                        rotationFraction: rotationFraction
-                    ) else {
-                        trialLambda = min(
-                            trialLambda * SilhouetteEdgePolish.lambdaIncrease,
-                            SilhouetteEdgePolish.maxLambda
+                guard let stepResult = try SilhouetteEdgePolish.backtrackStep(
+                    base: basePoseCentered,
+                    current: current0,
+                    currentScore: currentScore,
+                    system: totalSystem,
+                    lambda: lambda,
+                    scoreCandidate: { candidate0 in
+                        try meanMultiViewEdgeScore(
+                            states: states, pose0: candidate0, sigmas: sigmas
                         )
-                        continue
                     }
-                    var stepNorm = 0.0
-                    for value in step { stepNorm += value * value }
-                    stepNorm = sqrt(stepNorm)
-                    if stepNorm < SilhouetteEdgePolish.minScaledStepNorm { break }
-                    guard let candidate0 = SilhouetteEdgePolish.candidatePose(
-                        base: basePoseCentered, current: current0, scaledStep: step
-                    ) else {
-                        trialLambda = min(
-                            trialLambda * SilhouetteEdgePolish.lambdaIncrease,
-                            SilhouetteEdgePolish.maxLambda
-                        )
-                        continue
-                    }
-                    if SilhouetteEdgePolish.translationDistance(current0, candidate0) < 1e-7,
-                       SilhouetteEdgePolish.rotationAngle(current0, candidate0) < 1e-7 {
-                        trialLambda = min(
-                            trialLambda * SilhouetteEdgePolish.lambdaIncrease,
-                            SilhouetteEdgePolish.maxLambda
-                        )
-                        continue
-                    }
-                    let candidateScore = try meanMultiViewEdgeScore(
-                        states: states, pose0: candidate0, sigmas: sigmas
-                    )
-                    if candidateScore > currentScore + SilhouetteEdgePolish.minScoreImprovement {
-                        current0 = candidate0
-                        currentScore = candidateScore
-                        moved = true
-                        accepted = true
-                        lambda = max(
-                            trialLambda * SilhouetteEdgePolish.lambdaDecrease,
-                            SilhouetteEdgePolish.minLambda
-                        )
-                        break
-                    }
-                    trialLambda = min(
-                        trialLambda * SilhouetteEdgePolish.lambdaIncrease,
-                        SilhouetteEdgePolish.maxLambda
-                    )
-                    if trialLambda >= SilhouetteEdgePolish.maxLambda { break }
-                }
-                if !accepted { break }
+                ) else { break }
+                current0 = stepResult.pose
+                currentScore = stepResult.score
+                lambda = stepResult.lambda
+                moved = true
             }
 
             // Refresh each view's high-resolution contour once if rotation moved > 1.5°.
@@ -207,11 +165,9 @@ extension FoundationPoseEngine {
             }
         }
 
-        let movedFinal = moved && (
-            SilhouetteEdgePolish.translationDistance(basePoseCentered, current0) > 1e-6
-                || SilhouetteEdgePolish.rotationAngle(basePoseCentered, current0) > 1e-5
-        )
-        guard movedFinal else { return nil }
+        guard SilhouetteEdgePolish.hasMeaningfulMovement(
+            base: basePoseCentered, current: current0, moved: moved
+        ) else { return nil }
 
         // Symmetric fine verification on each view's fixed sample set; mean across views.
         var polishedMeanAccum: Float = 0
