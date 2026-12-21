@@ -185,13 +185,14 @@ extension MetalCropRenderer {
             dims: SIMD4<UInt32>(UInt32(count), UInt32(sampleCount), UInt32(frame.obsWidth), UInt32(frame.obsHeight)),
             depthDims: SIMD4<UInt32>(UInt32(frame.depthWidth), UInt32(frame.depthHeight), 0, 0)
         )
-        guard let enc = cmd.makeComputeCommandEncoder() else {
+        guard let depthTex = frame.depthTex,
+              let enc = cmd.makeComputeCommandEncoder() else {
             throw RenderError.batchEncodingFailed
         }
         enc.setComputePipelineState(edgeScorePipeline)
         enc.setTexture(frame.yTex, index: 0)
         enc.setTexture(frame.cbcrTex, index: 1)
-        enc.setTexture(frame.depthTex, index: 2)
+        enc.setTexture(depthTex, index: 2)
         enc.setBuffer(edgeSampleBuffer, offset: 0, index: 0)
         enc.setBuffer(edgePoseBuffer, offset: 0, index: 1)
         enc.setBuffer(edgePolishStatsBuffer, offset: 0, index: 2)
@@ -256,11 +257,12 @@ extension MetalCropRenderer {
                 UInt32(frame.depthWidth), UInt32(frame.depthHeight), 0, 0
             )
         )
-        guard let enc = cmd.makeComputeCommandEncoder() else { throw RenderError.batchEncodingFailed }
+        guard let depthTex = frame.depthTex,
+              let enc = cmd.makeComputeCommandEncoder() else { throw RenderError.batchEncodingFailed }
         enc.setComputePipelineState(edgeIrlsPipeline)
         enc.setTexture(frame.yTex, index: 0)
         enc.setTexture(frame.cbcrTex, index: 1)
-        enc.setTexture(frame.depthTex, index: 2)
+        enc.setTexture(depthTex, index: 2)
         enc.setBuffer(edgeSampleBuffer, offset: 0, index: 0)
         enc.setBuffer(edgeIrlsPartialBuffer, offset: 0, index: 1)
         enc.setBytes(&u, length: MemoryLayout<EdgeIrlsUniforms>.stride, index: 2)

@@ -42,6 +42,18 @@ extension MeshLockAligner {
             )
         }
         let (detector, renderer, engine) = try requireFullPipeline()
+        var snapshots: [GPUFrameSnapshot] = []
+        var activeViews: [MultiViewActiveView] = []
+        func releaseSnapshotsAndFlush() {
+            autoreleasepool {
+                activeViews.removeAll()
+                snapshots.removeAll()
+            }
+            renderer.flushTextureCache()
+        }
+        defer {
+            releaseSnapshotsAndFlush()
+        }
 
         let referenceIndex = frames.count - 1
         let reference = frames[referenceIndex]
@@ -50,6 +62,7 @@ extension MeshLockAligner {
         let minOrbit = max(config.minOrbitDegrees, 0)
 
         func singleFrameFallback(reason: String) throws -> MultiViewAlignmentResult? {
+            releaseSnapshotsAndFlush()
             guard let single = try align(frame: reference.frame) else { return nil }
             let totalMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
             let arkitWorld = PoseMath.arkitWorldFromCAD(
@@ -120,10 +133,11 @@ extension MeshLockAligner {
         }
 
         // Upload GPU snapshots for the selected views.
-        var snapshots: [GPUFrameSnapshot] = []
         snapshots.reserveCapacity(localCount)
         for positioned in localFrames {
-            guard let snapshot = try makeSnapshot(frame: positioned.frame, renderer: renderer) else {
+            guard let snapshot = try makeSnapshot(
+                frame: positioned.frame, renderer: renderer, includeDepth: true
+            ) else {
                 throw NSError(
                     domain: "MeshLockAligner", code: 2,
                     userInfo: [NSLocalizedDescriptionKey: "Failed to upload RGB-D frame to GPU"]
@@ -229,7 +243,6 @@ extension MeshLockAligner {
             return try singleFrameFallback(reason: "no_supporting_detection")
         }
 
-        var activeViews: [MultiViewActiveView] = []
         let activeLocals = [0] + keptSupportingLocal
         for local in activeLocals {
             guard let det = detections[local] else { continue }

@@ -1,3 +1,4 @@
+import Foundation
 import Metal
 import simd
 import XCTest
@@ -711,5 +712,314 @@ final class OrientationSearchTests: XCTestCase {
             mesh: mesh, frame: frame, posesCentered: [pose][...], cropRatio: 1.1
         )[0]
         XCTAssertGreaterThan(empty.violationFraction, 0.95)
+    }
+
+    func testTiledStage0AtlasMatchesSerialRenderAndPackAcross16PosesWithoutBleed() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let renderer = try MetalCropRenderer(device: device, size: 160, maxBatch: 16)
+        XCTAssertFalse(renderer.hasStage0AtlasAllocated)
+
+        // Include both an interior colored triangle and a wider tilted triangle that
+        // extends past the crop edges on close poses to stress scissor-rect isolation.
+        let mesh = try CADTrackingMesh(
+            vertices: [
+                SIMD3<Float>(-0.07, -0.05, -0.01), SIMD3<Float>(0.07, -0.04, 0.01), SIMD3<Float>(0.01, 0.06, 0.00),
+                SIMD3<Float>(-0.14, -0.10,  0.02), SIMD3<Float>(0.14, -0.09, -0.02), SIMD3<Float>(0.00, 0.13, 0.01),
+            ],
+            normals: [
+                SIMD3<Float>(0, 0, -1), SIMD3<Float>(0, 0, -1), SIMD3<Float>(0, 0, -1),
+                SIMD3<Float>(0.2, 0.1, -0.97), SIMD3<Float>(-0.2, 0.1, -0.97), SIMD3<Float>(0, -0.2, -0.98),
+            ],
+            colors: [
+                SIMD3<Float>(1, 0.2, 0.1), SIMD3<Float>(0.1, 1, 0.2), SIMD3<Float>(0.2, 0.3, 1),
+                SIMD3<Float>(0.9, 0.8, 0.1), SIMD3<Float>(0.1, 0.8, 0.9), SIMD3<Float>(0.8, 0.1, 0.9),
+            ],
+            indices: [0, 1, 2, 3, 4, 5],
+            device: device
+        )
+        let tex = try XCTUnwrap(device.makeTexture(descriptor: .texture2DDescriptor(
+            pixelFormat: .r32Float, width: 1, height: 1, mipmapped: false
+        )))
+        var depthVal: Float = 0.5
+        tex.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0,
+                    withBytes: &depthVal, bytesPerRow: MemoryLayout<Float>.stride)
+        let k = simd_float3x3(rows: [SIMD3(220, 0, 160), SIMD3(0, 220, 160), SIMD3(0, 0, 1)])
+        let frame = GPUFrameSnapshot(
+            yTex: tex, cbcrTex: tex, depthTex: tex,
+            obsWidth: 320, obsHeight: 320, depthWidth: 1, depthHeight: 1,
+            K: k, arkitWorldFromCam: matrix_identity_float4x4, timestamp: 0
+        )
+
+        let poses: [simd_float4x4] = (0..<16).map { i in
+            let yaw = Float(i) * (2.0 * Float.pi / 16.0)
+            let pitch = Float((i % 4) - 1) * 0.28
+            let rot = simd_float4x4(simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0)))
+                * simd_float4x4(simd_quatf(angle: pitch, axis: SIMD3<Float>(1, 0, 0)))
+            var pose = rot
+            let dx = Float((i % 4) - 2) * 0.015
+            let dy = Float((i / 4) - 2) * 0.012
+            let dz: Float = (i % 3 == 0) ? 0.36 : 0.52
+            pose.columns.3 = SIMD4<Float>(dx, dy, dz, 1)
+            return pose
+        }
+
+        // Baseline serial render+pack must not allocate the Stage 0 atlas.
+        try renderer.renderAndPackBatch(
+            mesh: mesh, frame: frame, posesCentered: poses,
+            cropRatio: 1.1, zInvalidThreshold: 0.1
+        )
+        XCTAssertFalse(renderer.hasStage0AtlasAllocated)
+
+        let totalFloats = 16 * 6 * 160 * 160
+        let renderPtr = renderer.renderBatchBuffer.contents().assumingMemoryBound(to: Float.self)
+        let expected = Array(UnsafeBufferPointer(start: renderPtr, count: totalFloats))
+
+        // Poison renderBatchBuffer and fill obsBatchBuffer with a known sentinel byte.
+        let sentinel: UInt8 = 0xA5
+        memset(renderer.renderBatchBuffer.contents(), 0xFF, renderer.renderBatchBuffer.length)
+        memset(renderer.obsBatchBuffer.contents(), Int32(sentinel), renderer.obsBatchBuffer.length)
+
+        try renderer.renderAndPackRenderBatchTiled(
+            mesh: mesh, frame: frame, posesCentered: poses,
+            cropRatio: 1.1, zInvalidThreshold: 0.1
+        )
+        XCTAssertTrue(renderer.hasStage0AtlasAllocated)
+        XCTAssertEqual(
+            renderer.lastStage0BatchPassCounts,
+            Stage0PassCounts(renderEncoders: 1, computeEncoders: 1)
+        )
+
+        // Every byte of obsBatchBuffer must remain completely untouched.
+        let obsBytes = UnsafeBufferPointer(
+            start: renderer.obsBatchBuffer.contents().assumingMemoryBound(to: UInt8.self),
+            count: renderer.obsBatchBuffer.length
+        )
+        XCTAssertTrue(obsBytes.allSatisfy { $0 == sentinel })
+
+        // Every channel of every pose in renderBatchBuffer must match serial renderAndPackBatch.
+        let actual = UnsafeBufferPointer(start: renderPtr, count: totalFloats)
+        var maxDiff: Float = 0
+        var nonZeroCount = 0
+        for i in 0..<totalFloats {
+            XCTAssertTrue(actual[i].isFinite, "Non-finite value at index \(i)")
+            let diff = abs(actual[i] - expected[i])
+            if diff > maxDiff { maxDiff = diff }
+            if actual[i] != 0 { nonZeroCount += 1 }
+        }
+        XCTAssertGreaterThan(nonZeroCount, 1000)
+        XCTAssertLessThanOrEqual(maxDiff, 1e-5)
+    }
+
+    func testTiledStage0MatchesSerialSearchTranslationsForUprightAndSphereBatches() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let renderer = try MetalCropRenderer(device: device, size: 160, maxBatch: 16)
+        guard renderer.supportsTranslationSearch() else { throw XCTSkip("Translation search unavailable") }
+
+        let mesh = try CADTrackingMesh(
+            vertices: [
+                SIMD3<Float>(-0.06, -0.05, 0.00), SIMD3<Float>(0.06, -0.04, 0.01), SIMD3<Float>(0.02, 0.05, -0.01),
+                SIMD3<Float>(-0.04,  0.04, 0.02), SIMD3<Float>(0.05,  0.03, -0.02), SIMD3<Float>(0.00, -0.06, 0.01),
+            ],
+            normals: Array(repeating: SIMD3<Float>(0, 0, -1), count: 6),
+            colors: [
+                SIMD3<Float>(1, 0, 0), SIMD3<Float>(0, 1, 0), SIMD3<Float>(0, 0, 1),
+                SIMD3<Float>(1, 1, 0), SIMD3<Float>(0, 1, 1), SIMD3<Float>(1, 0, 1),
+            ],
+            indices: [0, 1, 2, 3, 4, 5],
+            device: device
+        )
+        let tex = try XCTUnwrap(device.makeTexture(descriptor: .texture2DDescriptor(
+            pixelFormat: .r32Float, width: 1, height: 1, mipmapped: false
+        )))
+        var depthVal: Float = 0.5
+        tex.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0,
+                    withBytes: &depthVal, bytesPerRow: MemoryLayout<Float>.stride)
+        let k = simd_float3x3(rows: [SIMD3(220, 0, 160), SIMD3(0, 220, 160), SIMD3(0, 0, 1)])
+        let frame = GPUFrameSnapshot(
+            yTex: tex, cbcrTex: tex, depthTex: tex,
+            obsWidth: 320, obsHeight: 320, depthWidth: 1, depthHeight: 1,
+            K: k, arkitWorldFromCam: matrix_identity_float4x4, timestamp: 0
+        )
+        let seed = SIMD3<Float>(0, 0, 0.51)
+        let sentinel: UInt8 = 0x5A
+
+        for sphere in [false, true] {
+            let rotations = PoseMath.makeHybridRotationGrid(
+                gravityUpInCvCam: SIMD3<Float>(0, 0, 1),
+                uprightYaws: sphere ? 0 : 16,
+                sphereViews: sphere ? 16 : 0,
+                inplaneSteps: 1
+            )
+            let poses = rotations.prefix(16).map { r in
+                simd_float4x4(columns: (
+                    SIMD4<Float>(r.columns.0, 0),
+                    SIMD4<Float>(r.columns.1, 0),
+                    SIMD4<Float>(r.columns.2, 0),
+                    SIMD4<Float>(seed, 1)
+                ))
+            }
+            XCTAssertEqual(poses.count, 16)
+
+            try renderer.renderAndPackBatch(
+                mesh: mesh, frame: frame, posesCentered: poses,
+                cropRatio: 1.1, zInvalidThreshold: 0.1
+            )
+            let expected = try renderer.searchTranslations(
+                frame: frame, seed: seed, radius: mesh.radius, count: poses.count,
+                sphere: sphere, culling: .disabled
+            )
+
+            // Full tiled render-only pack + searchTranslations
+            memset(renderer.renderBatchBuffer.contents(), 0xFF, renderer.renderBatchBuffer.length)
+            memset(renderer.obsBatchBuffer.contents(), Int32(sentinel), renderer.obsBatchBuffer.length)
+            try renderer.renderAndPackRenderBatchTiled(
+                mesh: mesh, frame: frame, posesCentered: poses,
+                cropRatio: 1.1, zInvalidThreshold: 0.1
+            )
+            XCTAssertEqual(
+                renderer.lastStage0BatchPassCounts,
+                Stage0PassCounts(renderEncoders: 1, computeEncoders: 1)
+            )
+            let actualFull = try renderer.searchTranslations(
+                frame: frame, seed: seed, radius: mesh.radius, count: poses.count,
+                sphere: sphere, culling: .disabled
+            )
+            XCTAssertEqual(actualFull, expected)
+            let obsBytesFull = UnsafeBufferPointer(
+                start: renderer.obsBatchBuffer.contents().assumingMemoryBound(to: UInt8.self),
+                count: renderer.obsBatchBuffer.length
+            )
+            XCTAssertTrue(obsBytesFull.allSatisfy { $0 == sentinel })
+
+            // Stage 0 sparse tiled path via renderAndSearchTranslations
+            memset(renderer.renderBatchBuffer.contents(), 0xFF, renderer.renderBatchBuffer.length)
+            memset(renderer.obsBatchBuffer.contents(), Int32(sentinel), renderer.obsBatchBuffer.length)
+            let actualSparse = try renderer.renderAndSearchTranslations(
+                mesh: mesh, frame: frame, poses: poses, cropRatio: 1.1,
+                seed: seed, sphere: sphere, culling: .disabled
+            )
+            XCTAssertEqual(
+                renderer.lastStage0BatchPassCounts,
+                Stage0PassCounts(renderEncoders: 1, computeEncoders: 1)
+            )
+            XCTAssertEqual(actualSparse, expected)
+            let obsBytesSparse = UnsafeBufferPointer(
+                start: renderer.obsBatchBuffer.contents().assumingMemoryBound(to: UInt8.self),
+                count: renderer.obsBatchBuffer.length
+            )
+            XCTAssertTrue(obsBytesSparse.allSatisfy { $0 == sentinel })
+        }
+    }
+
+    func testStage0TiledAtlasTimingBenchmarkAcrossWorkloads() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let renderer = try MetalCropRenderer(device: device, size: 160, maxBatch: 16)
+
+        let mesh = try CADTrackingMesh(
+            vertices: [
+                SIMD3<Float>(-0.06, -0.05, 0.00), SIMD3<Float>(0.06, -0.04, 0.01), SIMD3<Float>(0.02, 0.05, -0.01),
+                SIMD3<Float>(-0.05,  0.05, 0.02), SIMD3<Float>(0.05,  0.04, -0.02), SIMD3<Float>(0.00, -0.06, 0.01),
+            ],
+            normals: Array(repeating: SIMD3<Float>(0, 0, -1), count: 6),
+            colors: [
+                SIMD3<Float>(1, 0, 0), SIMD3<Float>(0, 1, 0), SIMD3<Float>(0, 0, 1),
+                SIMD3<Float>(1, 1, 0), SIMD3<Float>(0, 1, 1), SIMD3<Float>(1, 0, 1),
+            ],
+            indices: [0, 1, 2, 3, 4, 5],
+            device: device
+        )
+        let tex = try XCTUnwrap(device.makeTexture(descriptor: .texture2DDescriptor(
+            pixelFormat: .r32Float, width: 1, height: 1, mipmapped: false
+        )))
+        var depthVal: Float = 0.5
+        tex.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0,
+                    withBytes: &depthVal, bytesPerRow: MemoryLayout<Float>.stride)
+        let k = simd_float3x3(rows: [SIMD3(220, 0, 160), SIMD3(0, 220, 160), SIMD3(0, 0, 1)])
+        let frame = GPUFrameSnapshot(
+            yTex: tex, cbcrTex: tex, depthTex: tex,
+            obsWidth: 320, obsHeight: 320, depthWidth: 1, depthHeight: 1,
+            K: k, arkitWorldFromCam: matrix_identity_float4x4, timestamp: 0
+        )
+
+        func makePoses(count: Int) -> [simd_float4x4] {
+            (0..<count).map { i in
+                let angle = Float(i) * (2.0 * Float.pi / Float(max(count, 1)))
+                var pose = simd_float4x4(simd_quatf(angle: angle, axis: SIMD3<Float>(0, 1, 0)))
+                pose.columns.3 = SIMD4<Float>(0, 0, 0.51, 1)
+                return pose
+            }
+        }
+
+        // Warm up both pipelines once before timing.
+        let warmup = makePoses(count: 16)
+        try renderer.renderAndPackBatch(
+            mesh: mesh, frame: frame, posesCentered: warmup, cropRatio: 1.1, zInvalidThreshold: 0.1
+        )
+        try renderer.renderAndPackRenderBatchTiled(
+            mesh: mesh, frame: frame, posesCentered: warmup, cropRatio: 1.1, zInvalidThreshold: 0.1
+        )
+
+        let workloads: [(label: String, poseCount: Int, expectedTiledPasses: Int)] = [
+            ("upright_40", 40, 6),
+            ("anyOrientation_64", 64, 8),
+            ("precision_256", 256, 32),
+        ]
+
+        for workload in workloads {
+            let poses = makePoses(count: workload.poseCount)
+
+            let tSerial0 = CFAbsoluteTimeGetCurrent()
+            var serialPasses = 0
+            for i in stride(from: 0, to: poses.count, by: renderer.maxBatch) {
+                let batch = Array(poses[i..<min(i + renderer.maxBatch, poses.count)])
+                try renderer.renderAndPackBatch(
+                    mesh: mesh, frame: frame, posesCentered: batch,
+                    cropRatio: 1.1, zInvalidThreshold: 0.1
+                )
+                serialPasses += 2 * batch.count
+            }
+            let serialMs = (CFAbsoluteTimeGetCurrent() - tSerial0) * 1000.0
+
+            let tTiledFull0 = CFAbsoluteTimeGetCurrent()
+            var tiledFullPasses = 0
+            for i in stride(from: 0, to: poses.count, by: renderer.maxBatch) {
+                let batch = Array(poses[i..<min(i + renderer.maxBatch, poses.count)])
+                try renderer.renderAndPackRenderBatchTiled(
+                    mesh: mesh, frame: frame, posesCentered: batch,
+                    cropRatio: 1.1, zInvalidThreshold: 0.1, searchOnly: false
+                )
+                tiledFullPasses += renderer.lastStage0BatchPassCounts.totalEncoders
+            }
+            let tiledFullMs = (CFAbsoluteTimeGetCurrent() - tTiledFull0) * 1000.0
+
+            let tTiledSparse0 = CFAbsoluteTimeGetCurrent()
+            var tiledSparsePasses = 0
+            for i in stride(from: 0, to: poses.count, by: renderer.maxBatch) {
+                let batch = Array(poses[i..<min(i + renderer.maxBatch, poses.count)])
+                try renderer.renderAndPackRenderBatchTiled(
+                    mesh: mesh, frame: frame, posesCentered: batch,
+                    cropRatio: 1.1, zInvalidThreshold: 0.1, searchOnly: true
+                )
+                tiledSparsePasses += renderer.lastStage0BatchPassCounts.totalEncoders
+            }
+            let tiledSparseMs = (CFAbsoluteTimeGetCurrent() - tTiledSparse0) * 1000.0
+
+            XCTAssertEqual(serialPasses, 2 * workload.poseCount)
+            XCTAssertEqual(tiledFullPasses, workload.expectedTiledPasses)
+            XCTAssertEqual(tiledSparsePasses, workload.expectedTiledPasses)
+            XCTAssertTrue(serialMs.isFinite && serialMs >= 0)
+            XCTAssertTrue(tiledFullMs.isFinite && tiledFullMs >= 0)
+            XCTAssertTrue(tiledSparseMs.isFinite && tiledSparseMs >= 0)
+
+            print(
+                String(
+                    format: "Stage0Benchmark %@ (%d poses): serial=%.2fms (%d passes) | tiled_full=%.2fms (%d passes) | tiled_search=%.2fms (%d passes)",
+                    workload.label, workload.poseCount,
+                    serialMs, serialPasses,
+                    tiledFullMs, tiledFullPasses,
+                    tiledSparseMs, tiledSparsePasses
+                )
+            )
+        }
     }
 }

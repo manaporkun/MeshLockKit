@@ -511,7 +511,11 @@ public final class MeshLockAligner: @unchecked Sendable {
         return q.visibleInlierFraction >= (0.68 - farRelax) || q.visibleEdgeScore >= 0.22
     }
 
-    func makeSnapshot(frame: RGBDInputFrame, renderer: MetalCropRenderer) throws -> GPUFrameSnapshot? {
+    func makeSnapshot(
+        frame: RGBDInputFrame,
+        renderer: MetalCropRenderer,
+        includeDepth: Bool = true
+    ) throws -> GPUFrameSnapshot? {
         do {
             try frame.validateSensorBuffers()
         } catch {
@@ -525,8 +529,52 @@ public final class MeshLockAligner: @unchecked Sendable {
             depthBuffer: frame.depthBuffer,
             K: frame.intrinsics,
             arkitWorldFromCam: matrix_identity_float4x4,
-            timestamp: frame.timestamp
+            timestamp: frame.timestamp,
+            includeDepth: includeDepth
         )
+    }
+
+    /// Execute `body` with a transient `GPUFrameSnapshot`, ensuring the snapshot and its
+    /// retained `CVMetalTexture` / bridged `MTLTexture` handles are released inside an
+    /// `autoreleasepool` before flushing the texture cache.
+    func withOptionalSnapshot<T>(
+        frame: RGBDInputFrame,
+        renderer: MetalCropRenderer,
+        includeDepth: Bool = true,
+        _ body: (GPUFrameSnapshot) throws -> T
+    ) throws -> T? {
+        defer { renderer.flushTextureCache() }
+        return try autoreleasepool {
+            guard let snapshot = try makeSnapshot(
+                frame: frame, renderer: renderer, includeDepth: includeDepth
+            ) else {
+                return nil
+            }
+            return try body(snapshot)
+        }
+    }
+
+    /// Execute `body` with a required transient `GPUFrameSnapshot`, throwing error code 2 if
+    /// GPU upload/binding fails, and flushing the texture cache once the snapshot and any
+    /// autoreleased CoreVideo Metal textures are released.
+    func withRequiredSnapshot<T>(
+        frame: RGBDInputFrame,
+        renderer: MetalCropRenderer,
+        includeDepth: Bool = true,
+        _ body: (GPUFrameSnapshot) throws -> T
+    ) throws -> T {
+        defer { renderer.flushTextureCache() }
+        return try autoreleasepool {
+            guard let snapshot = try makeSnapshot(
+                frame: frame, renderer: renderer, includeDepth: includeDepth
+            ) else {
+                throw NSError(
+                    domain: "MeshLockAligner", code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to upload RGB-D frame to GPU"]
+                )
+            }
+            return try body(snapshot)
+        }
     }
 
     func requirePipeline() throws -> (DINOv2CadDetector, MetalCropRenderer) {

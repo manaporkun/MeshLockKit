@@ -26,6 +26,23 @@ struct PackUniforms {
     var searchOnly: UInt32 = 0
 }
 
+struct TiledRenderPackUniforms {
+    var zInvalidThreshold: Float
+    var outSize: UInt32
+    var batchCount: UInt32
+    var tileCols: UInt32
+    var searchOnly: UInt32 = 0
+    var pad0: UInt32 = 0
+    var pad1: UInt32 = 0
+    var pad2: UInt32 = 0
+}
+
+struct Stage0PassCounts: Equatable, Sendable {
+    let renderEncoders: Int
+    let computeEncoders: Int
+    var totalEncoders: Int { renderEncoders + computeEncoders }
+}
+
 struct DinoSampleUniforms {
     var cropRectDisplay: SIMD4<Float>
     var outSize: UInt32
@@ -34,12 +51,35 @@ struct DinoSampleUniforms {
     var pad1: UInt32 = 0
 }
 
-/// GPU-resident snapshot of one ARFrame's sensor-native YCbCr planes + LiDAR depth.
-/// Zero CPU pixel loops; uploaded directly into Metal textures in <0.4 ms.
+/// Reusable fallback texture slot for non-IOSurface `CVPixelBuffer` inputs.
+/// Wrapping `MTLTexture` in a native Swift class allows `isKnownUniquelyReferenced`
+/// to safely reuse slots across frames while avoiding aliasing during multi-view calls.
+final class PooledTextureSlot: @unchecked Sendable {
+    let texture: MTLTexture
+
+    init(texture: MTLTexture) {
+        self.texture = texture
+    }
+}
+
+/// Internal instrumentation counters for verifying zero-copy binding and pool reuse in tests.
+struct FrameSnapshotDiagnostics: Equatable, Sendable {
+    var totalSnapshots: Int = 0
+    var textureAllocations: Int = 0
+    var fallbackCopyCount: Int = 0
+    var fallbackCopyBytes: Int = 0
+    var zeroCopyBindings: Int = 0
+    var depthBindings: Int = 0
+    var cacheFlushCount: Int = 0
+}
+
+/// GPU-resident snapshot of one ARFrame's sensor-native YCbCr planes + optional LiDAR depth.
+/// Wraps IOSurface-backed `CVPixelBuffer` planes via `CVMetalTextureCache` with zero copies,
+/// falling back to pooled `MTLTexture` uploads for CPU-allocated buffers.
 struct GPUFrameSnapshot: @unchecked Sendable {
     let yTex: MTLTexture
     let cbcrTex: MTLTexture
-    let depthTex: MTLTexture
+    let depthTex: MTLTexture?
     let obsWidth: Int
     let obsHeight: Int
     let depthWidth: Int
@@ -49,14 +89,55 @@ struct GPUFrameSnapshot: @unchecked Sendable {
     let timestamp: TimeInterval
     /// Optional depth-resolution (256x192) foreground mask attached to this snapshot.
     var foregroundMaskTexture: MTLTexture? = nil
+    /// Retained CoreVideo Metal texture wrappers keeping IOSurface-backed `MTLTexture` views alive.
+    private let cvMetalTextures: [CVMetalTexture]
+    /// Retained pooled fallback slots preventing reuse while this snapshot is alive.
+    private let pooledTextureSlots: [PooledTextureSlot]
+
+    init(
+        yTex: MTLTexture,
+        cbcrTex: MTLTexture,
+        depthTex: MTLTexture?,
+        obsWidth: Int,
+        obsHeight: Int,
+        depthWidth: Int,
+        depthHeight: Int,
+        K: simd_float3x3,
+        arkitWorldFromCam: simd_float4x4,
+        timestamp: TimeInterval,
+        foregroundMaskTexture: MTLTexture? = nil,
+        cvMetalTextures: [CVMetalTexture] = [],
+        pooledTextureSlots: [PooledTextureSlot] = []
+    ) {
+        self.yTex = yTex
+        self.cbcrTex = cbcrTex
+        self.depthTex = depthTex
+        self.obsWidth = obsWidth
+        self.obsHeight = obsHeight
+        self.depthWidth = depthWidth
+        self.depthHeight = depthHeight
+        self.K = K
+        self.arkitWorldFromCam = arkitWorldFromCam
+        self.timestamp = timestamp
+        self.foregroundMaskTexture = foregroundMaskTexture
+        self.cvMetalTextures = cvMetalTextures
+        self.pooledTextureSlots = pooledTextureSlots
+    }
 }
 
 /// High-speed Metal GPU renderer + compute crop packer for FoundationPose and DINOv2.
 final class MetalCropRenderer: @unchecked Sendable {
     private let device: MTLDevice
+    private let textureCacheLock = NSLock()
+    private let textureCache: CVMetalTextureCache?
+    private var fallbackYSlots: [PooledTextureSlot] = []
+    private var fallbackCbCrSlots: [PooledTextureSlot] = []
+    private var fallbackDepthSlots: [PooledTextureSlot] = []
+    private var snapshotDiagnostics = FrameSnapshotDiagnostics()
     let commandQueue: MTLCommandQueue
     let renderPipeline: MTLRenderPipelineState
     private let packPipeline: MTLComputePipelineState
+    private let packRenderTiledPipeline: MTLComputePipelineState
     let dinoSamplePipeline: MTLComputePipelineState
     private let dinoTemplatePipeline: MTLComputePipelineState
     let translationPipeline: MTLComputePipelineState?
@@ -79,6 +160,19 @@ final class MetalCropRenderer: @unchecked Sendable {
     let edgePoseBuffer: MTLBuffer
     let edgeIrlsPartialBuffer: MTLBuffer
     let depthStencilState: MTLDepthStencilState
+    private struct Stage0Atlas {
+        let color: MTLTexture
+        let xyz: MTLTexture
+        let depth: MTLTexture
+        let tileCols: Int
+        let tileRows: Int
+    }
+
+    static let stage0AtlasTileCols = 4
+    private var stage0Atlas: Stage0Atlas?
+    var hasStage0AtlasAllocated: Bool { stage0Atlas != nil }
+    private(set) var lastStage0BatchPassCounts = Stage0PassCounts(renderEncoders: 0, computeEncoders: 0)
+
     private let colorTexture: MTLTexture
     private let xyzTexture: MTLTexture
     private let depthTexture: MTLTexture
@@ -130,6 +224,7 @@ final class MetalCropRenderer: @unchecked Sendable {
         if let preferred = defaultLibraries.first(where: { candidate in
             candidate.makeFunction(name: "fp_crop_vertex") != nil
                 && candidate.makeFunction(name: "fp_pack_crop_pair") != nil
+                && candidate.makeFunction(name: "fp_pack_render_batch_tiled") != nil
         }) {
             library = preferred
         } else if let url = Bundle.module.url(forResource: "CropRasterizer", withExtension: "metal"),
@@ -143,6 +238,7 @@ final class MetalCropRenderer: @unchecked Sendable {
               let vFn = library.makeFunction(name: "fp_crop_vertex"),
               let fFn = library.makeFunction(name: "fp_crop_fragment"),
               let packFn = library.makeFunction(name: "fp_pack_crop_pair"),
+              let packTiledFn = library.makeFunction(name: "fp_pack_render_batch_tiled"),
               let dinoSampleFn = library.makeFunction(name: "fp_sample_rgb_224"),
               let rerankFn = library.makeFunction(name: "fp_rerank_scores"),
               let edgeExtractFn = library.makeFunction(name: "fp_extract_edge_samples"),
@@ -161,6 +257,7 @@ final class MetalCropRenderer: @unchecked Sendable {
         pipeDesc.depthAttachmentPixelFormat = .depth32Float
         self.renderPipeline = try device.makeRenderPipelineState(descriptor: pipeDesc)
         self.packPipeline = try device.makeComputePipelineState(function: packFn)
+        self.packRenderTiledPipeline = try device.makeComputePipelineState(function: packTiledFn)
         self.dinoSamplePipeline = try device.makeComputePipelineState(function: dinoSampleFn)
         self.dinoTemplatePipeline = try device.makeComputePipelineState(function: dinoTplFn)
         self.translationPipeline = library.makeFunction(name: "fp_search_translation_blocks").flatMap {
@@ -267,6 +364,37 @@ final class MetalCropRenderer: @unchecked Sendable {
         var oneByte: UInt8 = 255
         defaultFg.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &oneByte, bytesPerRow: 1)
         self.defaultFgMaskTex = defaultFg
+
+        var cache: CVMetalTextureCache?
+        let cacheStatus = CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache)
+        self.textureCache = (cacheStatus == kCVReturnSuccess) ? cache : nil
+    }
+
+    var hasTextureCache: Bool {
+        textureCache != nil
+    }
+
+    var snapshotDiagnosticsForTesting: FrameSnapshotDiagnostics {
+        textureCacheLock.lock()
+        defer { textureCacheLock.unlock() }
+        return snapshotDiagnostics
+    }
+
+    func resetSnapshotDiagnosticsForTesting() {
+        textureCacheLock.lock()
+        defer { textureCacheLock.unlock() }
+        snapshotDiagnostics = FrameSnapshotDiagnostics()
+    }
+
+    /// Flush unreferenced textures from the CoreVideo Metal texture cache so ARKit
+    /// pixel buffers are returned to their pool immediately after transient snapshots end.
+    func flushTextureCache() {
+        textureCacheLock.lock()
+        defer { textureCacheLock.unlock() }
+        if let cache = textureCache {
+            CVMetalTextureCacheFlush(cache, 0)
+            snapshotDiagnostics.cacheFlushCount += 1
+        }
     }
 
     /// Build a depth-resolution (`256×192`) foreground mask texture for GPU orientation/translation
@@ -304,73 +432,294 @@ final class MetalCropRenderer: @unchecked Sendable {
         return copy
     }
 
-    /// Upload ARFrame's YCbCr planes + LiDAR Float32 depth directly to GPU textures (zero CPU loops!).
+    /// Bind ARFrame's YCbCr planes + optional LiDAR Float32 depth to GPU textures.
+    /// Uses `CVMetalTextureCache` zero-copy wrapping when buffers are IOSurface-backed
+    /// with matching pixel formats (`420f` / `DepthFloat32`), and falls back to
+    /// dimension-keyed reusable `MTLTexture` slots otherwise.
+    ///
+    /// - Important: Callers must keep the returned `GPUFrameSnapshot` alive until all GPU
+    ///   command buffers referencing its textures have completed; releasing it earlier allows
+    ///   pooled fallback slots or `CVPixelBufferPool` buffers to be recycled while still in-flight.
     func makeFrameSnapshot(
         rgbBuffer: CVPixelBuffer,
         depthBuffer: CVPixelBuffer,
         K: simd_float3x3,
         arkitWorldFromCam: simd_float4x4,
-        timestamp: TimeInterval
+        timestamp: TimeInterval,
+        includeDepth: Bool = true
     ) -> GPUFrameSnapshot? {
-        guard CVPixelBufferLockBaseAddress(rgbBuffer, .readOnly) == kCVReturnSuccess else { return nil }
-        guard CVPixelBufferLockBaseAddress(depthBuffer, .readOnly) == kCVReturnSuccess else {
-            CVPixelBufferUnlockBaseAddress(rgbBuffer, .readOnly)
-            return nil
-        }
-        defer {
-            CVPixelBufferUnlockBaseAddress(rgbBuffer, .readOnly)
-            CVPixelBufferUnlockBaseAddress(depthBuffer, .readOnly)
-        }
-
         let yW = CVPixelBufferGetWidthOfPlane(rgbBuffer, 0)
         let yH = CVPixelBufferGetHeightOfPlane(rgbBuffer, 0)
         let uvW = CVPixelBufferGetWidthOfPlane(rgbBuffer, 1)
         let uvH = CVPixelBufferGetHeightOfPlane(rgbBuffer, 1)
         let dW = CVPixelBufferGetWidth(depthBuffer)
         let dH = CVPixelBufferGetHeight(depthBuffer)
-
-        guard let yBase = CVPixelBufferGetBaseAddressOfPlane(rgbBuffer, 0),
-              let uvBase = CVPixelBufferGetBaseAddressOfPlane(rgbBuffer, 1),
-              let dBase = CVPixelBufferGetBaseAddress(depthBuffer) else {
-            return nil
+        guard yW > 0, yH > 0, uvW > 0, uvH > 0 else { return nil }
+        if includeDepth {
+            guard dW > 0, dH > 0 else { return nil }
         }
 
-        func makeTexture(_ format: MTLPixelFormat, _ width: Int, _ height: Int) -> MTLTexture? {
-            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width, height: height, mipmapped: false)
-            desc.usage = [.shaderRead]
-            return device.makeTexture(descriptor: desc)
-        }
-        guard let yTex = makeTexture(.r8Unorm, yW, yH),
-              let uvTex = makeTexture(.rg8Unorm, uvW, uvH),
-              let dTex = makeTexture(.r32Float, dW, dH) else {
-            return nil
+        let rgbZeroCopyEligible =
+            CVPixelBufferGetPixelFormatType(rgbBuffer) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            && CVPixelBufferGetPlaneCount(rgbBuffer) == 2
+            && CVPixelBufferGetIOSurface(rgbBuffer) != nil
+        let depthZeroCopyEligible = includeDepth
+            && CVPixelBufferGetPixelFormatType(depthBuffer) == kCVPixelFormatType_DepthFloat32
+            && CVPixelBufferGetIOSurface(depthBuffer) != nil
+
+        var retainedCVTextures: [CVMetalTexture] = []
+        retainedCVTextures.reserveCapacity(includeDepth ? 3 : 2)
+        var retainedSlots: [PooledTextureSlot] = []
+        retainedSlots.reserveCapacity(includeDepth ? 3 : 2)
+
+        textureCacheLock.lock()
+        defer { textureCacheLock.unlock() }
+
+        if let cache = textureCache {
+            CVMetalTextureCacheFlush(cache, 0)
+            snapshotDiagnostics.cacheFlushCount += 1
         }
 
-        yTex.replace(
-            region: MTLRegionMake2D(0, 0, yW, yH), mipmapLevel: 0,
-            withBytes: yBase, bytesPerRow: CVPixelBufferGetBytesPerRowOfPlane(rgbBuffer, 0)
-        )
-        uvTex.replace(
-            region: MTLRegionMake2D(0, 0, uvW, uvH), mipmapLevel: 0,
-            withBytes: uvBase, bytesPerRow: CVPixelBufferGetBytesPerRowOfPlane(rgbBuffer, 1)
-        )
-        dTex.replace(
-            region: MTLRegionMake2D(0, 0, dW, dH), mipmapLevel: 0,
-            withBytes: dBase, bytesPerRow: CVPixelBufferGetBytesPerRow(depthBuffer)
-        )
+        var addedZeroCopyBindings = 0
+        var addedFallbackCopyCount = 0
+        var addedFallbackCopyBytes = 0
+        var addedDepthBindings = 0
+
+        // 1. Bind RGB luma (plane 0) and chroma (plane 1).
+        let yTex: MTLTexture
+        let uvTex: MTLTexture
+        if rgbZeroCopyEligible,
+           let cache = textureCache,
+           let wrappedRGB = wrapRGBPlanesZeroCopyLocked(
+               cache: cache, rgbBuffer: rgbBuffer, yW: yW, yH: yH, uvW: uvW, uvH: uvH
+           ) {
+            yTex = wrappedRGB.yTex
+            uvTex = wrappedRGB.uvTex
+            retainedCVTextures.append(wrappedRGB.yCVTex)
+            retainedCVTextures.append(wrappedRGB.uvCVTex)
+            addedZeroCopyBindings += 2
+        } else {
+            guard let uploadedRGB = uploadRGBPlanesFallbackLocked(
+                rgbBuffer: rgbBuffer, yW: yW, yH: yH, uvW: uvW, uvH: uvH
+            ) else {
+                return nil
+            }
+            yTex = uploadedRGB.ySlot.texture
+            uvTex = uploadedRGB.uvSlot.texture
+            retainedSlots.append(uploadedRGB.ySlot)
+            retainedSlots.append(uploadedRGB.uvSlot)
+            addedFallbackCopyCount += 2
+            addedFallbackCopyBytes += uploadedRGB.copiedBytes
+        }
+
+        // 2. Optionally bind Float32 depth plane.
+        var depthTex: MTLTexture? = nil
+        if includeDepth {
+            if depthZeroCopyEligible,
+               let cache = textureCache,
+               let wrappedDepth = wrapDepthPlaneZeroCopyLocked(
+                   cache: cache, depthBuffer: depthBuffer, dW: dW, dH: dH
+               ) {
+                depthTex = wrappedDepth.depthTex
+                retainedCVTextures.append(wrappedDepth.depthCVTex)
+                addedZeroCopyBindings += 1
+                addedDepthBindings += 1
+            } else {
+                guard let uploadedDepth = uploadDepthPlaneFallbackLocked(
+                    depthBuffer: depthBuffer, dW: dW, dH: dH
+                ) else {
+                    return nil
+                }
+                depthTex = uploadedDepth.slot.texture
+                retainedSlots.append(uploadedDepth.slot)
+                addedFallbackCopyCount += 1
+                addedFallbackCopyBytes += uploadedDepth.copiedBytes
+                addedDepthBindings += 1
+            }
+        }
+
+        snapshotDiagnostics.zeroCopyBindings += addedZeroCopyBindings
+        snapshotDiagnostics.fallbackCopyCount += addedFallbackCopyCount
+        snapshotDiagnostics.fallbackCopyBytes += addedFallbackCopyBytes
+        snapshotDiagnostics.depthBindings += addedDepthBindings
+        snapshotDiagnostics.totalSnapshots += 1
 
         return GPUFrameSnapshot(
             yTex: yTex,
             cbcrTex: uvTex,
-            depthTex: dTex,
+            depthTex: depthTex,
             obsWidth: yW,
             obsHeight: yH,
             depthWidth: dW,
             depthHeight: dH,
             K: K,
             arkitWorldFromCam: arkitWorldFromCam,
-            timestamp: timestamp
+            timestamp: timestamp,
+            cvMetalTextures: retainedCVTextures,
+            pooledTextureSlots: retainedSlots
         )
+    }
+
+    private func wrapPlaneZeroCopyLocked(
+        cache: CVMetalTextureCache,
+        pixelBuffer: CVPixelBuffer,
+        pixelFormat: MTLPixelFormat,
+        width: Int,
+        height: Int,
+        planeIndex: Int
+    ) -> (cvTex: CVMetalTexture, mtlTex: MTLTexture)? {
+        autoreleasepool {
+            var cvTexture: CVMetalTexture?
+            let status = CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault,
+                cache,
+                pixelBuffer,
+                nil,
+                pixelFormat,
+                width,
+                height,
+                planeIndex,
+                &cvTexture
+            )
+            guard status == kCVReturnSuccess,
+                  let cvTex = cvTexture,
+                  let mtlTex = CVMetalTextureGetTexture(cvTex) else {
+                return nil
+            }
+            return (cvTex, mtlTex)
+        }
+    }
+
+    private func wrapRGBPlanesZeroCopyLocked(
+        cache: CVMetalTextureCache,
+        rgbBuffer: CVPixelBuffer,
+        yW: Int, yH: Int,
+        uvW: Int, uvH: Int
+    ) -> (yTex: MTLTexture, uvTex: MTLTexture, yCVTex: CVMetalTexture, uvCVTex: CVMetalTexture)? {
+        guard let yWrapped = wrapPlaneZeroCopyLocked(
+            cache: cache, pixelBuffer: rgbBuffer, pixelFormat: .r8Unorm,
+            width: yW, height: yH, planeIndex: 0
+        ),
+              let uvWrapped = wrapPlaneZeroCopyLocked(
+            cache: cache, pixelBuffer: rgbBuffer, pixelFormat: .rg8Unorm,
+            width: uvW, height: uvH, planeIndex: 1
+        ) else {
+            return nil
+        }
+        return (yWrapped.mtlTex, uvWrapped.mtlTex, yWrapped.cvTex, uvWrapped.cvTex)
+    }
+
+    private func wrapDepthPlaneZeroCopyLocked(
+        cache: CVMetalTextureCache,
+        depthBuffer: CVPixelBuffer,
+        dW: Int, dH: Int
+    ) -> (depthTex: MTLTexture, depthCVTex: CVMetalTexture)? {
+        guard let dWrapped = wrapPlaneZeroCopyLocked(
+            cache: cache, pixelBuffer: depthBuffer, pixelFormat: .r32Float,
+            width: dW, height: dH, planeIndex: 0
+        ) else {
+            return nil
+        }
+        return (dWrapped.mtlTex, dWrapped.cvTex)
+    }
+
+    private func acquireFallbackSlotLocked(
+        in slots: inout [PooledTextureSlot],
+        format: MTLPixelFormat,
+        width: Int,
+        height: Int
+    ) -> PooledTextureSlot? {
+        // Always check `isKnownUniquelyReferenced(&slots[i])` BEFORE any property read
+        // on `slots[i]` so Debug (-Onone) temporary ARC retains cannot defeat pooling.
+        var staleIndices: [Int] = []
+        for i in slots.indices {
+            if isKnownUniquelyReferenced(&slots[i]) {
+                let tex = slots[i].texture
+                if tex.pixelFormat == format,
+                   tex.width == width,
+                   tex.height == height {
+                    return slots[i]
+                }
+                if tex.width != width || tex.height != height {
+                    staleIndices.append(i)
+                }
+            }
+        }
+        // Evict any unreferenced slots with stale dimensions so resolution changes do not accumulate.
+        for i in staleIndices.reversed() {
+            slots.remove(at: i)
+        }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: format, width: width, height: height, mipmapped: false
+        )
+        desc.usage = [.shaderRead]
+        guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+        snapshotDiagnostics.textureAllocations += 1
+        let slot = PooledTextureSlot(texture: tex)
+        slots.append(slot)
+        return slot
+    }
+
+    private func uploadRGBPlanesFallbackLocked(
+        rgbBuffer: CVPixelBuffer,
+        yW: Int, yH: Int,
+        uvW: Int, uvH: Int
+    ) -> (ySlot: PooledTextureSlot, uvSlot: PooledTextureSlot, copiedBytes: Int)? {
+        guard CVPixelBufferLockBaseAddress(rgbBuffer, .readOnly) == kCVReturnSuccess else {
+            return nil
+        }
+        defer { CVPixelBufferUnlockBaseAddress(rgbBuffer, .readOnly) }
+        guard let yBase = CVPixelBufferGetBaseAddressOfPlane(rgbBuffer, 0),
+              let uvBase = CVPixelBufferGetBaseAddressOfPlane(rgbBuffer, 1) else {
+            return nil
+        }
+        let yBytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(rgbBuffer, 0)
+        let uvBytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(rgbBuffer, 1)
+        guard yBytesPerRow >= yW, uvBytesPerRow >= uvW * 2 else {
+            return nil
+        }
+        guard let ySlot = acquireFallbackSlotLocked(in: &fallbackYSlots, format: .r8Unorm, width: yW, height: yH),
+              let uvSlot = acquireFallbackSlotLocked(in: &fallbackCbCrSlots, format: .rg8Unorm, width: uvW, height: uvH) else {
+            return nil
+        }
+
+        ySlot.texture.replace(
+            region: MTLRegionMake2D(0, 0, yW, yH), mipmapLevel: 0,
+            withBytes: yBase, bytesPerRow: yBytesPerRow
+        )
+        uvSlot.texture.replace(
+            region: MTLRegionMake2D(0, 0, uvW, uvH), mipmapLevel: 0,
+            withBytes: uvBase, bytesPerRow: uvBytesPerRow
+        )
+        return (ySlot, uvSlot, yBytesPerRow * yH + uvBytesPerRow * uvH)
+    }
+
+    private func uploadDepthPlaneFallbackLocked(
+        depthBuffer: CVPixelBuffer,
+        dW: Int, dH: Int
+    ) -> (slot: PooledTextureSlot, copiedBytes: Int)? {
+        guard CVPixelBufferLockBaseAddress(depthBuffer, .readOnly) == kCVReturnSuccess else {
+            return nil
+        }
+        defer { CVPixelBufferUnlockBaseAddress(depthBuffer, .readOnly) }
+        guard let dBase = CVPixelBufferGetBaseAddress(depthBuffer) else {
+            return nil
+        }
+        let dBytesPerRow = CVPixelBufferGetBytesPerRow(depthBuffer)
+        guard dBytesPerRow >= dW * MemoryLayout<Float>.stride else {
+            return nil
+        }
+        guard let depthSlot = acquireFallbackSlotLocked(
+            in: &fallbackDepthSlots, format: .r32Float, width: dW, height: dH
+        ) else {
+            return nil
+        }
+
+        depthSlot.texture.replace(
+            region: MTLRegionMake2D(0, 0, dW, dH), mipmapLevel: 0,
+            withBytes: dBase, bytesPerRow: dBytesPerRow
+        )
+        return (depthSlot, dBytesPerRow * dH)
     }
 
     /// Hardware-rasterize and GPU-pack one batch of centered CAD crops into
@@ -386,6 +735,9 @@ final class MetalCropRenderer: @unchecked Sendable {
         obsBuf: MTLBuffer,
         cmd: MTLCommandBuffer
     ) throws {
+        guard let depthTex = frame.depthTex else {
+            throw RenderError.batchEncodingFailed
+        }
         let count = posesCentered.count
         let tgSize = MTLSize(width: 16, height: 16, depth: 1)
         let packedSize = searchOnly ? 20 : size
@@ -467,7 +819,7 @@ final class MetalCropRenderer: @unchecked Sendable {
                 cEnc.setTexture(xyzTexture, index: 1)
                 cEnc.setTexture(frame.yTex, index: 2)
                 cEnc.setTexture(frame.cbcrTex, index: 3)
-                cEnc.setTexture(frame.depthTex, index: 4)
+                cEnc.setTexture(depthTex, index: 4)
                 cEnc.setBuffer(renderBuf, offset: 0, index: 0)
                 cEnc.setBuffer(obsBuf, offset: 0, index: 1)
                 cEnc.setBytes(&pUniforms, length: MemoryLayout<PackUniforms>.stride, index: 2)
@@ -477,6 +829,170 @@ final class MetalCropRenderer: @unchecked Sendable {
                 throw RenderError.batchEncodingFailed
             }
         }
+    }
+
+    private func ensureStage0Atlas() throws -> Stage0Atlas {
+        if let atlas = stage0Atlas {
+            return atlas
+        }
+        let tileCols = Self.stage0AtlasTileCols
+        let tileRows = max(Self.stage0AtlasTileCols, (maxBatch + tileCols - 1) / tileCols)
+        let width = tileCols * size
+        let height = tileRows * size
+        func makeAtlasTex(format: MTLPixelFormat, usage: MTLTextureUsage) -> MTLTexture? {
+            let d = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: format, width: width, height: height, mipmapped: false
+            )
+            d.usage = usage
+            d.storageMode = .private
+            return device.makeTexture(descriptor: d)
+        }
+        guard let cTex = makeAtlasTex(format: .rgba32Float, usage: [.renderTarget, .shaderRead]),
+              let xTex = makeAtlasTex(format: .rgba32Float, usage: [.renderTarget, .shaderRead]),
+              let dTex = makeAtlasTex(format: .depth32Float, usage: [.renderTarget]) else {
+            throw RenderError.batchEncodingFailed
+        }
+        let atlas = Stage0Atlas(color: cTex, xyz: xTex, depth: dTex, tileCols: tileCols, tileRows: tileRows)
+        stage0Atlas = atlas
+        return atlas
+    }
+
+    /// Stage 0 tiled batch render + render-only compute pack.
+    /// Encodes all `posesCentered` into a lazily allocated 4x4 atlas inside one
+    /// `MTLRenderCommandEncoder` (using per-tile viewport + scissor rect to prevent
+    /// bleed) and packs only `renderBuf` in one `MTLComputeCommandEncoder` without
+    /// binding any observed textures or `obsBatchBuffer`.
+    func renderBatchCropsTiled(
+        mesh: CADTrackingMesh,
+        frame: GPUFrameSnapshot,
+        posesCentered: [simd_float4x4],
+        cropRatio: Float,
+        zInvalidThreshold: Float,
+        searchOnly: Bool = false,
+        renderBuf: MTLBuffer,
+        cmd: MTLCommandBuffer
+    ) throws {
+        let count = posesCentered.count
+        guard (1...maxBatch).contains(count),
+              !searchOnly || size == 160,
+              count * MemoryLayout<SIMD4<Float>>.stride <= 4096 else {
+            throw RenderError.batchEncodingFailed
+        }
+        let atlas = try ensureStage0Atlas()
+        let invRadius: Float = 1.0 / max(mesh.radius, 1e-5)
+
+        var poseTransAndInvRad: [SIMD4<Float>] = []
+        poseTransAndInvRad.reserveCapacity(count)
+
+        // Pass 1: Hardware rasterize all poses in the batch into one 4x4 tiled atlas.
+        let rp = MTLRenderPassDescriptor()
+        rp.colorAttachments[0].texture = atlas.color
+        rp.colorAttachments[0].loadAction = .clear
+        rp.colorAttachments[0].storeAction = .store
+        rp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+
+        rp.colorAttachments[1].texture = atlas.xyz
+        rp.colorAttachments[1].loadAction = .clear
+        rp.colorAttachments[1].storeAction = .store
+        rp.colorAttachments[1].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+
+        rp.depthAttachment.texture = atlas.depth
+        rp.depthAttachment.loadAction = .clear
+        rp.depthAttachment.storeAction = .dontCare
+        rp.depthAttachment.clearDepth = 1.0
+
+        guard let rEnc = cmd.makeRenderCommandEncoder(descriptor: rp) else {
+            throw RenderError.batchEncodingFailed
+        }
+        rEnc.setRenderPipelineState(renderPipeline)
+        rEnc.setDepthStencilState(depthStencilState)
+        rEnc.setCullMode(.none)
+        rEnc.setVertexBuffer(mesh.vertexBuffer, offset: 0, index: 0)
+        for b in 0..<count {
+            let pose = posesCentered[b]
+            let crop = PoseMath.computeCropWindow(
+                poseCentered: pose, K: frame.K, meshDiameter: mesh.diameter,
+                cropRatio: cropRatio, outSize: size
+            )
+            let tileX = (b % atlas.tileCols) * size
+            let tileY = (b / atlas.tileCols) * size
+            rEnc.setViewport(MTLViewport(
+                originX: Double(tileX), originY: Double(tileY),
+                width: Double(size), height: Double(size),
+                znear: 0.0, zfar: 1.0
+            ))
+            rEnc.setScissorRect(MTLScissorRect(x: tileX, y: tileY, width: size, height: size))
+            var rUniforms = RenderUniforms(
+                pose: pose,
+                K: frame.K,
+                cropBBox: crop.renderBBox,
+                outSize: SIMD2<Float>(Float(size), Float(size)),
+                zNear: 0.01,
+                zFar: 10.0
+            )
+            rEnc.setVertexBytes(&rUniforms, length: MemoryLayout<RenderUniforms>.stride, index: 1)
+            rEnc.drawIndexedPrimitives(
+                type: .triangle,
+                indexCount: mesh.indexCount,
+                indexType: .uint32,
+                indexBuffer: mesh.indexBuffer,
+                indexBufferOffset: 0
+            )
+            let t = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
+            poseTransAndInvRad.append(SIMD4<Float>(t.x, t.y, t.z, invRadius))
+        }
+        rEnc.endEncoding()
+
+        // Pass 2: Pack only the 6 rendered channels from the tiled atlas into renderBuf.
+        let tgSize = MTLSize(width: 16, height: 16, depth: 1)
+        let packedSize = searchOnly ? 20 : size
+        let tgCount = MTLSize(
+            width: (packedSize + tgSize.width - 1) / tgSize.width,
+            height: (packedSize + tgSize.height - 1) / tgSize.height,
+            depth: count
+        )
+        var uniforms = TiledRenderPackUniforms(
+            zInvalidThreshold: zInvalidThreshold,
+            outSize: UInt32(size),
+            batchCount: UInt32(count),
+            tileCols: UInt32(atlas.tileCols),
+            searchOnly: searchOnly ? 1 : 0
+        )
+        guard let cEnc = cmd.makeComputeCommandEncoder() else {
+            throw RenderError.batchEncodingFailed
+        }
+        cEnc.setComputePipelineState(packRenderTiledPipeline)
+        cEnc.setTexture(atlas.color, index: 0)
+        cEnc.setTexture(atlas.xyz, index: 1)
+        cEnc.setBuffer(renderBuf, offset: 0, index: 0)
+        cEnc.setBytes(&uniforms, length: MemoryLayout<TiledRenderPackUniforms>.stride, index: 1)
+        poseTransAndInvRad.withUnsafeBytes { raw in
+            guard let baseAddress = raw.baseAddress else { return }
+            cEnc.setBytes(baseAddress, length: raw.count, index: 2)
+        }
+        cEnc.dispatchThreadgroups(tgCount, threadsPerThreadgroup: tgSize)
+        cEnc.endEncoding()
+
+        lastStage0BatchPassCounts = Stage0PassCounts(renderEncoders: 1, computeEncoders: 1)
+    }
+
+    /// Synchronous Stage 0 tiled render-and-pack entry point.
+    /// Packs only `renderBatchBuffer` in 2 GPU passes (1 render + 1 compute) and leaves
+    /// `obsBatchBuffer` completely untouched.
+    func renderAndPackRenderBatchTiled(
+        mesh: CADTrackingMesh,
+        frame: GPUFrameSnapshot,
+        posesCentered: [simd_float4x4],
+        cropRatio: Float,
+        zInvalidThreshold: Float,
+        searchOnly: Bool = false
+    ) throws {
+        let handle = try startRenderOnlyBatchTiled(
+            mesh: mesh, frame: frame, posesCentered: posesCentered,
+            cropRatio: cropRatio, zInvalidThreshold: zInvalidThreshold,
+            bufferSet: .refine, slot: 0, searchOnly: searchOnly
+        )
+        try waitForPackBatch(handle)
     }
 
     /// The engine's synchronous Core ML predictions read these shared buffers

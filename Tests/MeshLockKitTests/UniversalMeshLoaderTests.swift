@@ -588,6 +588,145 @@ final class UniversalMeshLoaderTests: XCTestCase {
         XCTAssertEqual(mesh.dimensionsMeters.y, 50, accuracy: 1e-4)
     }
 
+    func testBinaryPLYNonZeroDataSliceParsesCorrectly() throws {
+        var body = Data()
+        for p: SIMD3<Float> in [SIMD3(1, 2, 3), SIMD3(4, 5, 6), SIMD3(7, 8, 9)] {
+            appendF32LE(&body, p.x); appendF32LE(&body, p.y); appendF32LE(&body, p.z)
+        }
+        body.append(contentsOf: [3, 0, 1, 2])
+        let ply = makeBinaryPLY(
+            headerLines: [
+                "ply",
+                "format binary_little_endian 1.0",
+                "element vertex 3",
+                "property float x",
+                "property float y",
+                "property float z",
+                "element face 1",
+                "property list uchar uchar vertex_indices",
+            ],
+            body: body
+        )
+        var padded = Data(repeating: 0xAA, count: 17)
+        padded.append(ply)
+        let slice = padded[17...]
+        XCTAssertEqual(slice.startIndex, 17)
+
+        let parsed = try CADTrackingMesh.parseBinaryOrAsciiPLY(data: slice)
+        XCTAssertEqual(parsed.vertices.count, 3)
+        XCTAssertEqual(parsed.vertices[0], SIMD3<Float>(1, 2, 3))
+        XCTAssertEqual(parsed.vertices[2], SIMD3<Float>(7, 8, 9))
+        XCTAssertEqual(parsed.indices, [0, 1, 2])
+
+        // Truncated slice still throws cleanly without offset misalignment.
+        let truncatedSlice = padded[17..<(padded.count - 1)]
+        XCTAssertThrowsError(try CADTrackingMesh.parseBinaryOrAsciiPLY(data: truncatedSlice)) { error in
+            let nsError = error as NSError
+            XCTAssertEqual(nsError.domain, "CADTrackingMesh")
+            XCTAssertTrue(nsError.localizedDescription.contains("Truncated"))
+        }
+    }
+
+    func testASCIIPLYSkippedVertexRowRejectsOutOfRangeFaceIndex() throws {
+        let ascii = """
+        ply
+        format ascii 1.0
+        element vertex 4
+        property float x
+        property float y
+        property float z
+        element face 2
+        property list uchar int vertex_indices
+        end_header
+        0 0
+        0 0 0
+        0.1 0 0
+        0 0.1 0
+        3 0 1 3
+        3 0 1 2
+        """
+        let parsed = try CADTrackingMesh.parseBinaryOrAsciiPLY(data: Data(ascii.utf8))
+        XCTAssertEqual(parsed.vertices.count, 3)
+        // First face references index 3 (< declared vertexCount 4, but >= parsed vertices.count 3) and must be skipped.
+        XCTAssertEqual(parsed.indices, [0, 1, 2])
+    }
+
+    func testBinaryPLYRejectsFloatingPointFaceListTypes() {
+        var vertexBody = Data()
+        for p: SIMD3<Float> in [SIMD3(0, 0, 0), SIMD3(0.1, 0, 0), SIMD3(0, 0.1, 0)] {
+            appendF32LE(&vertexBody, p.x); appendF32LE(&vertexBody, p.y); appendF32LE(&vertexBody, p.z)
+        }
+        let cases: [(countType: String, indexType: String, expected: String)] = [
+            ("float", "int", "Unsupported PLY face count type"),
+            ("float32", "int", "Unsupported PLY face count type"),
+            ("double", "int", "Unsupported PLY face count type"),
+            ("float64", "int", "Unsupported PLY face count type"),
+            ("uchar", "float", "Unsupported PLY face index type"),
+            ("uchar", "float32", "Unsupported PLY face index type"),
+            ("uchar", "double", "Unsupported PLY face index type"),
+            ("uchar", "float64", "Unsupported PLY face index type"),
+        ]
+        for testCase in cases {
+            let data = makeBinaryPLY(
+                headerLines: [
+                    "ply",
+                    "format binary_little_endian 1.0",
+                    "element vertex 3",
+                    "property float x",
+                    "property float y",
+                    "property float z",
+                    "element face 0",
+                    "property list \(testCase.countType) \(testCase.indexType) vertex_indices",
+                ],
+                body: vertexBody
+            )
+            XCTAssertThrowsError(try CADTrackingMesh.parseBinaryOrAsciiPLY(data: data)) { error in
+                let nsError = error as NSError
+                XCTAssertEqual(nsError.domain, "CADTrackingMesh")
+                XCTAssertEqual(nsError.code, 18)
+                XCTAssertTrue(
+                    nsError.localizedDescription.contains(testCase.expected),
+                    "Expected '\(testCase.expected)' in '\(nsError.localizedDescription)'"
+                )
+            }
+        }
+    }
+
+    func testPLYRejectsMalformedNonNumericAndOverflowingCounts() {
+        let cases: [(vertex: String, face: String, expected: String)] = [
+            ("abc", "0", "Invalid PLY vertex count"),
+            ("3", "xyz", "Invalid PLY face count"),
+            ("999999999999999999999999", "0", "Invalid PLY vertex count"),
+            ("3", "999999999999999999999999", "Invalid PLY face count"),
+            ("\(Int(UInt32.max) + 1)", "0", "UInt32 index limit"),
+        ]
+        for format in ["binary_little_endian 1.0", "ascii 1.0"] {
+            for testCase in cases {
+                let data = makeBinaryPLY(
+                    headerLines: [
+                        "ply",
+                        "format \(format)",
+                        "element vertex \(testCase.vertex)",
+                        "property float x",
+                        "property float y",
+                        "property float z",
+                        "element face \(testCase.face)",
+                    ],
+                    body: Data()
+                )
+                XCTAssertThrowsError(try CADTrackingMesh.parseBinaryOrAsciiPLY(data: data)) { error in
+                    let nsError = error as NSError
+                    XCTAssertEqual(nsError.domain, "CADTrackingMesh")
+                    XCTAssertEqual(nsError.code, 17)
+                    XCTAssertTrue(
+                        nsError.localizedDescription.contains(testCase.expected),
+                        "Expected '\(testCase.expected)' in '\(nsError.localizedDescription)'"
+                    )
+                }
+            }
+        }
+    }
+
     func testModelIONegativeScaleFlipsWindingAndNormalUsesInverseTranspose() throws {
         let usda = """
         #usda 1.0

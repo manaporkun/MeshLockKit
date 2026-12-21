@@ -14,6 +14,32 @@ static int fg_at(const float *crop, size_t plane, float radius, float tz,
             zn != 0.0f) && z > 0.01f;
 }
 
+/* Edge-replicated 3x3 Sobel magnitude of observed luma at (xx, yy). */
+static float sobel_luma_at(const float *oin, int S, size_t plane,
+                           int xx, int yy) {
+    float g[9];
+    int gi = 0, dx, dy;
+    float gx, gy;
+    for (dy = -1; dy <= 1; dy++) {
+        int cy = yy + dy;
+        if (cy < 0) cy = 0;
+        if (cy > S - 1) cy = S - 1;
+        for (dx = -1; dx <= 1; dx++) {
+            int cx = xx + dx;
+            size_t cidx;
+            if (cx < 0) cx = 0;
+            if (cx > S - 1) cx = S - 1;
+            cidx = (size_t)cy * (size_t)S + (size_t)cx;
+            g[gi++] = 0.299f * oin[0 * plane + cidx] +
+                      0.587f * oin[1 * plane + cidx] +
+                      0.114f * oin[2 * plane + cidx];
+        }
+    }
+    gx = (-g[0] - 2.0f * g[3] - g[6] + g[2] + 2.0f * g[5] + g[8]) * 0.125f;
+    gy = (-g[0] - 2.0f * g[1] - g[2] + g[6] + 2.0f * g[7] + g[8]) * 0.125f;
+    return sqrtf(gx * gx + gy * gy);
+}
+
 mlk_status mlk_rerank_components(const float *render_input,
                                  const float *obs_input, const float *poses,
                                  int batch, float mesh_diameter,
@@ -21,19 +47,12 @@ mlk_status mlk_rerank_components(const float *render_input,
     const int S = MLK_CROP_SIZE;
     const size_t plane = (size_t)S * (size_t)S;
     float radius;
-    float *gray = NULL, *mag = NULL;
     int b, x, y;
     if (!render_input || !obs_input || !poses || !out_comps || batch < 1 ||
         !(mesh_diameter > 0.0f)) {
         return MLK_ERR_INVALID_ARG;
     }
     radius = mesh_diameter * 0.5f;
-    gray = (float *)malloc(plane * sizeof(float));
-    mag = (float *)malloc(plane * sizeof(float));
-    if (!gray || !mag) {
-        free(gray); free(mag);
-        return MLK_ERR_NO_MEMORY;
-    }
 
     for (b = 0; b < batch; b++) {
         const float *rin = render_input + (size_t)b * 6 * plane;
@@ -77,35 +96,9 @@ mlk_status mlk_rerank_components(const float *render_input,
         comp.depth_score = comp.inlier_fraction - 1.6f * comp.violation_fraction;
         comp.valid_fraction = (float)n_both / (float)n_fg;
 
-        /* Observed luma + Sobel magnitude (edge-replicated 3x3). */
-        {
-            size_t i;
-            int xx, yy;
-            for (i = 0; i < plane; i++) {
-                gray[i] = 0.299f * oin[0 * plane + i] + 0.587f * oin[1 * plane + i] +
-                          0.114f * oin[2 * plane + i];
-            }
-            for (yy = 0; yy < S; yy++) {
-                for (xx = 0; xx < S; xx++) {
-                    float g[9];
-                    int gi = 0, dx, dy;
-                    float gx, gy;
-                    for (dy = -1; dy <= 1; dy++) {
-                        for (dx = -1; dx <= 1; dx++) {
-                            int cx = xx + dx; if (cx < 0) cx = 0; if (cx > S - 1) cx = S - 1;
-                            int cy = yy + dy; if (cy < 0) cy = 0; if (cy > S - 1) cy = S - 1;
-                            g[gi++] = gray[(size_t)cy * (size_t)S + (size_t)cx];
-                        }
-                    }
-                    gx = (-g[0] - 2.0f * g[3] - g[6] + g[2] + 2.0f * g[5] + g[8]) * 0.125f;
-                    gy = (-g[0] - 2.0f * g[1] - g[2] + g[6] + 2.0f * g[7] + g[8]) * 0.125f;
-                    mag[(size_t)yy * (size_t)S + (size_t)xx] = sqrtf(gx * gx + gy * gy);
-                }
-            }
-        }
-
         /* Visible silhouette pixels: fg with a non-fg 4-neighbour (image
-         * border counts as outside), minus occluded ones (dz < -15 mm). */
+         * border counts as outside), minus occluded ones (dz < -15 mm).
+         * Luma + 3x3 edge-replicated Sobel are computed lazily here. */
         {
             static const int DX[4] = {1, -1, 0, 0};
             static const int DY[4] = {0, 0, 1, -1};
@@ -134,7 +127,7 @@ mlk_status mlk_rerank_components(const float *render_input,
                                dz < -0.015f;
                     if (occluded) continue;
                     n_edge++;
-                    edge_sum += tanh((double)mag[idx] * 3.0);
+                    edge_sum += tanh((double)sobel_luma_at(oin, S, plane, xx, yy) * 3.0);
                 }
             }
             comp.edge_count = n_edge;
@@ -143,7 +136,6 @@ mlk_status mlk_rerank_components(const float *render_input,
         out_comps[b] = comp;
     }
 
-    free(gray); free(mag);
     return MLK_OK;
 }
 

@@ -20,13 +20,17 @@ extension MeshLockAligner {
         pipelineLock.lock()
         defer { pipelineLock.unlock() }
         let (detector, renderer) = try requirePipeline()
-        guard let snapshot = try makeSnapshot(frame: frame, renderer: renderer) else { return 0 }
-        let peak = try detector.quickPresenceCheck(
-            gpuFrame: snapshot,
-            depthBuffer: frame.depthBuffer,
-            renderer: renderer,
-            rotation90CW: frame.rotation90CW
-        )
+        let peak = try withOptionalSnapshot(
+            frame: frame, renderer: renderer, includeDepth: false
+        ) { snapshot in
+            try detector.quickPresenceCheck(
+                gpuFrame: snapshot,
+                depthBuffer: frame.depthBuffer,
+                renderer: renderer,
+                rotation90CW: frame.rotation90CW
+            )
+        }
+        guard let peak else { return 0 }
         logger?.log(.debug, category: .detect, "Quick presence check", metrics: ["peak": Double(peak)])
         return peak
     }
@@ -48,12 +52,30 @@ extension MeshLockAligner {
         let validHint = DINOv2CadDetector.validHintSensorUV(hintSensorUV)
         let effectiveSpeed = speed ?? presetSpec.defaultRegistrationSpeed
         let (detector, renderer, engine) = try requireFullPipeline()
-        guard let snapshot = try makeSnapshot(frame: frame, renderer: renderer) else {
-            throw NSError(
-                domain: "MeshLockAligner", code: 2,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to upload RGB-D frame to GPU"]
+        return try withRequiredSnapshot(frame: frame, renderer: renderer, includeDepth: true) { snapshot in
+            try alignWithSnapshot(
+                frame: frame,
+                snapshot: snapshot,
+                validHint: validHint,
+                effectiveSpeed: effectiveSpeed,
+                detector: detector,
+                renderer: renderer,
+                engine: engine,
+                progress: progress
             )
         }
+    }
+
+    private func alignWithSnapshot(
+        frame: RGBDInputFrame,
+        snapshot: GPUFrameSnapshot,
+        validHint: SIMD2<Float>?,
+        effectiveSpeed: RegistrationSpeed,
+        detector: DINOv2CadDetector,
+        renderer: MetalCropRenderer,
+        engine: FoundationPoseEngine,
+        progress: ((Float) -> Void)?
+    ) throws -> AlignmentResult? {
         let detectStart = CFAbsoluteTimeGetCurrent()
         var detections: [DINOv2CadDetector.DetectionResult] = []
         let rotSteps = (effectiveSpeed == .precision) ? 4 : 1
@@ -361,13 +383,9 @@ extension MeshLockAligner {
         pipelineLock.lock()
         defer { pipelineLock.unlock() }
         let (_, renderer, engine) = try requireFullPipeline()
-        guard let snapshot = try makeSnapshot(frame: frame, renderer: renderer) else {
-            throw NSError(
-                domain: "MeshLockAligner", code: 2,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to upload RGB-D frame to GPU"]
-            )
+        let res = try withRequiredSnapshot(frame: frame, renderer: renderer, includeDepth: true) { snapshot in
+            try engine.trackOne(frame: snapshot, seedCvCamFromCAD: seedCvCamFromCAD, iterations: iterations)
         }
-        let res = try engine.trackOne(frame: snapshot, seedCvCamFromCAD: seedCvCamFromCAD, iterations: iterations)
         logger?.log(.debug, category: .track, "trackOne refined", metrics: [
             "track_ms": res.elapsedMs,
             "iters": Double(iterations),
@@ -388,18 +406,14 @@ extension MeshLockAligner {
         pipelineLock.lock()
         defer { pipelineLock.unlock() }
         let (_, renderer, engine) = try requireFullPipeline()
-        guard let snapshot = try makeSnapshot(frame: frame, renderer: renderer) else {
-            throw NSError(
-                domain: "MeshLockAligner", code: 2,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to upload RGB-D frame to GPU"]
+        let res = try withRequiredSnapshot(frame: frame, renderer: renderer, includeDepth: true) { snapshot in
+            try engine.trackHybrid(
+                frame: snapshot,
+                seedCvCamFromCAD: seedCvCamFromCAD,
+                refineIterations: refineIterations,
+                polishEdges: polishEdges
             )
         }
-        let res = try engine.trackHybrid(
-            frame: snapshot,
-            seedCvCamFromCAD: seedCvCamFromCAD,
-            refineIterations: refineIterations,
-            polishEdges: polishEdges
-        )
         logger?.log(.debug, category: .track, "trackHybrid refined", metrics: [
             "track_ms": res.elapsedMs,
             "iters": Double(refineIterations),
@@ -419,83 +433,79 @@ extension MeshLockAligner {
         defer { pipelineLock.unlock() }
         let start = CFAbsoluteTimeGetCurrent()
         let (_, renderer, engine) = try requireFullPipeline()
-        guard let snapshot = try makeSnapshot(frame: frame, renderer: renderer) else {
-            throw NSError(
-                domain: "MeshLockAligner", code: 2,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to upload RGB-D frame to GPU"]
+        return try withRequiredSnapshot(frame: frame, renderer: renderer, includeDepth: true) { snapshot in
+            let centroid = quickDepthCentroid(
+                near: lastCvCamFromCAD, modelCenter: engine.mesh.modelCenter, frame: frame
             )
-        }
-        let centroid = quickDepthCentroid(
-            near: lastCvCamFromCAD, modelCenter: engine.mesh.modelCenter, frame: frame
-        )
-        do {
-            let registration = try engine.recoverLocal(
-                frame: snapshot, lastCvCamFromCAD: lastCvCamFromCAD, lidarCentroid: centroid
-            )
-            let components = registration.winnerComponents
-            let quality = LockQualityMetrics(
-                scoreNetLogit: registration.bestScore,
-                dinoPeakScore: 0,
-                visibleInlierFraction: components.inlierFraction,
-                freeSpaceViolationFraction: components.violationFraction,
-                visibleEdgeScore: components.edgeScore,
-                validDepthFraction: components.validFraction,
-                distanceMeters: components.tz,
-                agreeingHypotheses: registration.agreeingHypotheses
-            )
-            let grade = quality.evaluateGrade()
-            let consistent = PoseMath.isLocallyConsistent(
-                candidate: PoseMath.centeredPose(
-                    fromOriginal: registration.cvCamFromCAD, modelCenter: engine.mesh.modelCenter
-                ),
-                reference: PoseMath.centeredPose(
-                    fromOriginal: lastCvCamFromCAD, modelCenter: engine.mesh.modelCenter
-                ),
-                objectDiameter: engine.mesh.diameter,
-                maxTranslationMeters: max(engine.mesh.radius * 1.5, 0.06),
-                maxRotationDegrees: 48
-            )
-            let accepted = registration.bestScore.isFinite
-                && registration.bestScore <= 6.0
-                && registration.agreeingHypotheses >= 3
-                && grade == .trackerReady
-                && consistent
-            let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
-            logger?.log(
-                accepted ? .info : .debug,
-                category: .register,
-                accepted ? "recover_local accepted" : "recover_local rejected",
-                metrics: [
-                    "recover_local_ms": elapsedMs,
-                    "hypotheses": Double(registration.hypothesesEvaluated),
-                    "fit": Double(registration.agreeingHypotheses),
-                    "inlier": Double(components.inlierFraction),
-                    "viol": Double(components.violationFraction),
-                    "edge": Double(components.edgeScore),
-                    "valid_depth": Double(components.validFraction),
-                    "consistent": consistent ? 1 : 0,
-                    "grade_ready": grade == .trackerReady ? 1 : 0,
-                ]
-            )
-            guard accepted else { return nil }
-            return AlignmentResult(
-                cvCamFromCAD: registration.cvCamFromCAD,
-                bestScore: registration.bestScore,
-                dinoPeakScore: 0,
-                quality: quality,
-                hypothesesEvaluated: registration.hypothesesEvaluated,
-                seedCount: registration.seedCount,
-                priorCount: registration.priorCount,
-                isPartialOrClipped: false,
-                projectedDiameterFraction: 0,
-                isCloseUpView: false,
-                elapsedMs: elapsedMs
-            )
-        } catch {
-            logger?.log(.error, category: .register, "recover_local failed", metrics: [
-                "recover_local_ms": (CFAbsoluteTimeGetCurrent() - start) * 1000.0,
-            ])
-            throw error
+            do {
+                let registration = try engine.recoverLocal(
+                    frame: snapshot, lastCvCamFromCAD: lastCvCamFromCAD, lidarCentroid: centroid
+                )
+                let components = registration.winnerComponents
+                let quality = LockQualityMetrics(
+                    scoreNetLogit: registration.bestScore,
+                    dinoPeakScore: 0,
+                    visibleInlierFraction: components.inlierFraction,
+                    freeSpaceViolationFraction: components.violationFraction,
+                    visibleEdgeScore: components.edgeScore,
+                    validDepthFraction: components.validFraction,
+                    distanceMeters: components.tz,
+                    agreeingHypotheses: registration.agreeingHypotheses
+                )
+                let grade = quality.evaluateGrade()
+                let consistent = PoseMath.isLocallyConsistent(
+                    candidate: PoseMath.centeredPose(
+                        fromOriginal: registration.cvCamFromCAD, modelCenter: engine.mesh.modelCenter
+                    ),
+                    reference: PoseMath.centeredPose(
+                        fromOriginal: lastCvCamFromCAD, modelCenter: engine.mesh.modelCenter
+                    ),
+                    objectDiameter: engine.mesh.diameter,
+                    maxTranslationMeters: max(engine.mesh.radius * 1.5, 0.06),
+                    maxRotationDegrees: 48
+                )
+                let accepted = registration.bestScore.isFinite
+                    && registration.bestScore <= 6.0
+                    && registration.agreeingHypotheses >= 3
+                    && grade == .trackerReady
+                    && consistent
+                let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+                logger?.log(
+                    accepted ? .info : .debug,
+                    category: .register,
+                    accepted ? "recover_local accepted" : "recover_local rejected",
+                    metrics: [
+                        "recover_local_ms": elapsedMs,
+                        "hypotheses": Double(registration.hypothesesEvaluated),
+                        "fit": Double(registration.agreeingHypotheses),
+                        "inlier": Double(components.inlierFraction),
+                        "viol": Double(components.violationFraction),
+                        "edge": Double(components.edgeScore),
+                        "valid_depth": Double(components.validFraction),
+                        "consistent": consistent ? 1 : 0,
+                        "grade_ready": grade == .trackerReady ? 1 : 0,
+                    ]
+                )
+                guard accepted else { return nil }
+                return AlignmentResult(
+                    cvCamFromCAD: registration.cvCamFromCAD,
+                    bestScore: registration.bestScore,
+                    dinoPeakScore: 0,
+                    quality: quality,
+                    hypothesesEvaluated: registration.hypothesesEvaluated,
+                    seedCount: registration.seedCount,
+                    priorCount: registration.priorCount,
+                    isPartialOrClipped: false,
+                    projectedDiameterFraction: 0,
+                    isCloseUpView: false,
+                    elapsedMs: elapsedMs
+                )
+            } catch {
+                logger?.log(.error, category: .register, "recover_local failed", metrics: [
+                    "recover_local_ms": (CFAbsoluteTimeGetCurrent() - start) * 1000.0,
+                ])
+                throw error
+            }
         }
     }
 

@@ -182,6 +182,67 @@ kernel void fp_pack_crop_pair(
     obsOut[base + 5 * plane + idx] = normB.z;
 }
 
+struct TiledRenderPackUniforms {
+    float zInvalidThreshold;    // 0.001 for RefineNet, 0.1 for ScoreNet / Stage 0
+    uint outSize;               // 160
+    uint batchCount;            // 1 .. maxBatch
+    uint tileCols;              // 4 for 4x4 tiled atlas
+    uint searchOnly;            // 1 = sparse 20x20 search lattice, 0 = full outSize x outSize
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+// Render-only Stage 0 compute packer: reads each pose's tile (b % tileCols, b / tileCols)
+// from the 4x4 color and XYZ atlases and packs only the 6 Float32 rendered channels into
+// renderOut ([B, 6, outSize, outSize] NCHW). Never binds or writes observed textures/buffers.
+kernel void fp_pack_render_batch_tiled(
+    texture2d<float, access::read>   renderColorAtlas   [[texture(0)]],
+    texture2d<float, access::read>   renderXyzAtlas     [[texture(1)]],
+    device float*                    renderOut          [[buffer(0)]],
+    constant TiledRenderPackUniforms& u                 [[buffer(1)]],
+    constant float4*                 poseTransAndInvRad [[buffer(2)]],
+    uint3                            gid                [[thread_position_in_grid]]
+) {
+    const uint b = gid.z;
+    if (b >= u.batchCount) {
+        return;
+    }
+    uint2 localCoord = gid.xy;
+    if (u.searchOnly) {
+        localCoord = fp_search_pixel(localCoord);
+    }
+    if (localCoord.x >= u.outSize || localCoord.y >= u.outSize) {
+        return;
+    }
+
+    const uint tileCol = b % u.tileCols;
+    const uint tileRow = b / u.tileCols;
+    const uint2 atlasCoord = uint2(tileCol * u.outSize + localCoord.x,
+                                   tileRow * u.outSize + localCoord.y);
+
+    const uint plane = u.outSize * u.outSize;
+    const uint base = b * 6 * plane;
+    const uint idx = localCoord.y * u.outSize + localCoord.x;
+
+    float4 rc = renderColorAtlas.read(atlasCoord);
+    float4 rx = renderXyzAtlas.read(atlasCoord);
+    renderOut[base + 0 * plane + idx] = rc.r;
+    renderOut[base + 1 * plane + idx] = rc.g;
+    renderOut[base + 2 * plane + idx] = rc.b;
+    if (rx.z < u.zInvalidThreshold) {
+        renderOut[base + 3 * plane + idx] = 0.0;
+        renderOut[base + 4 * plane + idx] = 0.0;
+        renderOut[base + 5 * plane + idx] = 0.0;
+    } else {
+        float4 transAndInvRad = poseTransAndInvRad[b];
+        float3 normA = (rx.xyz - transAndInvRad.xyz) * transAndInvRad.w;
+        renderOut[base + 3 * plane + idx] = (fabs(normA.x) < 2.0) ? normA.x : 0.0;
+        renderOut[base + 4 * plane + idx] = (fabs(normA.y) < 2.0) ? normA.y : 0.0;
+        renderOut[base + 5 * plane + idx] = (fabs(normA.z) < 2.0) ? normA.z : 0.0;
+    }
+}
+
 struct DinoSampleUniforms {
     float4 cropRectDisplay; // (u0, v0, u1, v1) in normalized upright display coords [0, 1]
     uint outSize;           // 224

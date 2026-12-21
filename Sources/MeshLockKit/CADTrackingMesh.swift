@@ -156,7 +156,7 @@ public final class CADTrackingMesh: @unchecked Sendable {
         )
     }
 
-    private struct ParsedPLY {
+    struct ParsedPLY {
         var vertices: [SIMD3<Float>]
         var normals: [SIMD3<Float>]
         var colors: [SIMD3<Float>]
@@ -169,17 +169,26 @@ public final class CADTrackingMesh: @unchecked Sendable {
         let byteSize: Int
     }
 
-    private static func typeByteSize(_ t: String) -> Int {
+    private static func typeByteSize(_ t: String) -> Int? {
         switch t {
         case "char", "uchar", "int8", "uint8": return 1
         case "short", "ushort", "int16", "uint16": return 2
         case "int", "uint", "int32", "uint32", "float", "float32": return 4
         case "double", "float64", "int64", "uint64": return 8
-        default: return 0
+        default: return nil
         }
     }
 
-    private static func parseBinaryOrAsciiPLY(data: Data) throws -> ParsedPLY {
+    private static func integerTypeByteSize(_ t: String) -> Int? {
+        switch t {
+        case "char", "uchar", "int8", "uint8": return 1
+        case "short", "ushort", "int16", "uint16": return 2
+        case "int", "uint", "int32", "uint32": return 4
+        default: return nil
+        }
+    }
+
+    static func parseBinaryOrAsciiPLY(data: Data) throws -> ParsedPLY {
         let endMarker = Data("end_header\n".utf8)
         let crlfMarker = Data("end_header\r\n".utf8)
         let headerRange: Range<Data.Index>
@@ -216,12 +225,34 @@ public final class CADTrackingMesh: @unchecked Sendable {
             case "element":
                 if tokens.count >= 3 {
                     currentElement = tokens[1]
-                    if currentElement == "vertex" { vertexCount = Int(tokens[2]) ?? 0 }
-                    if currentElement == "face" { faceCount = Int(tokens[2]) ?? 0 }
+                    if currentElement == "vertex" {
+                        guard let count = Int(tokens[2]) else {
+                            throw NSError(
+                                domain: "CADTrackingMesh", code: 17,
+                                userInfo: [NSLocalizedDescriptionKey: "Invalid PLY vertex count '\(tokens[2])'"]
+                            )
+                        }
+                        vertexCount = count
+                    }
+                    if currentElement == "face" {
+                        guard let count = Int(tokens[2]) else {
+                            throw NSError(
+                                domain: "CADTrackingMesh", code: 17,
+                                userInfo: [NSLocalizedDescriptionKey: "Invalid PLY face count '\(tokens[2])'"]
+                            )
+                        }
+                        faceCount = count
+                    }
                 }
             case "property":
                 if currentElement == "vertex" && tokens.count >= 3 && tokens[1] != "list" {
-                    vertexProps.append(PropSpec(name: tokens[2], type: tokens[1], byteSize: typeByteSize(tokens[1])))
+                    guard let byteSize = typeByteSize(tokens[1]) else {
+                        throw NSError(
+                            domain: "CADTrackingMesh", code: 18,
+                            userInfo: [NSLocalizedDescriptionKey: "Unsupported PLY vertex property type '\(tokens[1])' for '\(tokens[2])'"]
+                        )
+                    }
+                    vertexProps.append(PropSpec(name: tokens[2], type: tokens[1], byteSize: byteSize))
                 } else if currentElement == "face" && tokens.count >= 5 && tokens[1] == "list" {
                     faceCountType = tokens[2]
                     faceIndexType = tokens[3]
@@ -238,6 +269,12 @@ public final class CADTrackingMesh: @unchecked Sendable {
             throw NSError(
                 domain: "CADTrackingMesh", code: 17,
                 userInfo: [NSLocalizedDescriptionKey: "PLY element counts must be non-negative"]
+            )
+        }
+        guard vertexCount <= Int(UInt32.max) else {
+            throw NSError(
+                domain: "CADTrackingMesh", code: 17,
+                userInfo: [NSLocalizedDescriptionKey: "PLY vertex count \(vertexCount) exceeds UInt32 index limit"]
             )
         }
 
@@ -264,7 +301,14 @@ public final class CADTrackingMesh: @unchecked Sendable {
                 )
             }
             propOffsets[p.name] = (vertexStride, p.type)
-            vertexStride += p.byteSize
+            let (nextStride, strideOverflow) = vertexStride.addingReportingOverflow(p.byteSize)
+            guard !strideOverflow else {
+                throw NSError(
+                    domain: "CADTrackingMesh", code: 18,
+                    userInfo: [NSLocalizedDescriptionKey: "PLY vertex stride overflow"]
+                )
+            }
+            vertexStride = nextStride
         }
 
         guard let xSpec = propOffsets["x"],
@@ -273,6 +317,18 @@ public final class CADTrackingMesh: @unchecked Sendable {
             throw NSError(
                 domain: "CADTrackingMesh", code: 7,
                 userInfo: [NSLocalizedDescriptionKey: "Binary PLY missing required x/y/z vertex properties"]
+            )
+        }
+        guard let countSize = integerTypeByteSize(faceCountType) else {
+            throw NSError(
+                domain: "CADTrackingMesh", code: 18,
+                userInfo: [NSLocalizedDescriptionKey: "Unsupported PLY face count type '\(faceCountType)'"]
+            )
+        }
+        guard let idxSize = integerTypeByteSize(faceIndexType) else {
+            throw NSError(
+                domain: "CADTrackingMesh", code: 18,
+                userInfo: [NSLocalizedDescriptionKey: "Unsupported PLY face index type '\(faceIndexType)'"]
             )
         }
         let nxSpec = propOffsets["nx"]
@@ -284,31 +340,32 @@ public final class CADTrackingMesh: @unchecked Sendable {
         let hasNormals = nxSpec != nil && nySpec != nil && nzSpec != nil
         let hasColors = rSpec != nil && gSpec != nil && bSpec != nil
 
-        let bodyStart = headerRange.upperBound
-        guard bodyStart <= data.count else {
+        let bodyOffset = headerRange.upperBound - data.startIndex
+        guard bodyOffset >= 0, bodyOffset <= data.count else {
             throw NSError(
                 domain: "CADTrackingMesh", code: 8,
                 userInfo: [NSLocalizedDescriptionKey: "PLY file is truncated before binary body"]
             )
         }
-        let availableBodyBytes = data.count - bodyStart
-        if vertexCount > 0 {
-            guard vertexStride > 0, vertexStride <= availableBodyBytes,
-                  vertexCount <= availableBodyBytes / vertexStride else {
-                throw NSError(
-                    domain: "CADTrackingMesh", code: 8,
-                    userInfo: [NSLocalizedDescriptionKey: "Truncated binary PLY vertex data: \(vertexCount) vertices need \(vertexStride) bytes each, only \(availableBodyBytes) bytes available"]
-                )
-            }
+        let availableBodyBytes = data.count - bodyOffset
+        let (vertexBytes, vertexMulOverflow) = vertexCount.multipliedReportingOverflow(by: vertexStride)
+        let (verticesEndOffset, vertexEndOverflow) = bodyOffset.addingReportingOverflow(vertexBytes)
+        guard !vertexMulOverflow, !vertexEndOverflow, verticesEndOffset <= data.count else {
+            throw NSError(
+                domain: "CADTrackingMesh", code: 8,
+                userInfo: [NSLocalizedDescriptionKey: "Truncated binary PLY vertex data: \(vertexCount) vertices need \(vertexStride) bytes each, only \(availableBodyBytes) bytes available"]
+            )
         }
         vertices.reserveCapacity(vertexCount)
         normals.reserveCapacity(vertexCount)
         colors.reserveCapacity(vertexCount)
 
         var indices = [UInt32]()
-        let maxIndexReserve = availableBodyBytes / 3
-        let requestedIndexReserve = faceCount <= Int.max / 3 ? faceCount * 3 : maxIndexReserve
-        indices.reserveCapacity(min(max(0, requestedIndexReserve), maxIndexReserve))
+        let availableFaceBytes = data.count - verticesEndOffset
+        let maxPossibleIndices = availableFaceBytes / idxSize
+        let (faceTimesThree, faceMulOverflow) = faceCount.multipliedReportingOverflow(by: 3)
+        let requestedIndexReserve = faceMulOverflow ? maxPossibleIndices : faceTimesThree
+        indices.reserveCapacity(min(requestedIndexReserve, maxPossibleIndices))
 
         try data.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.baseAddress else {
@@ -366,9 +423,9 @@ public final class CADTrackingMesh: @unchecked Sendable {
                 }
             }
 
-            var cursor = bodyStart
+            var cursor = bodyOffset
             for _ in 0..<vertexCount {
-                guard cursor >= bodyStart, cursor <= totalBytes,
+                guard cursor >= bodyOffset, cursor <= totalBytes,
                       vertexStride >= 0, vertexStride <= totalBytes - cursor else {
                     throw NSError(
                         domain: "CADTrackingMesh", code: 8,
@@ -404,20 +461,6 @@ public final class CADTrackingMesh: @unchecked Sendable {
                 cursor += vertexStride
             }
 
-            let countSize = typeByteSize(faceCountType)
-            let idxSize = typeByteSize(faceIndexType)
-            guard countSize == 1 || countSize == 2 || countSize == 4 else {
-                throw NSError(
-                    domain: "CADTrackingMesh", code: 18,
-                    userInfo: [NSLocalizedDescriptionKey: "Unsupported PLY face count type '\(faceCountType)'"]
-                )
-            }
-            guard idxSize == 1 || idxSize == 2 || idxSize == 4 else {
-                throw NSError(
-                    domain: "CADTrackingMesh", code: 18,
-                    userInfo: [NSLocalizedDescriptionKey: "Unsupported PLY face index type '\(faceIndexType)'"]
-                )
-            }
             for _ in 0..<faceCount {
                 guard cursor >= 0, cursor <= totalBytes, countSize <= totalBytes - cursor else {
                     throw NSError(
@@ -533,22 +576,23 @@ public final class CADTrackingMesh: @unchecked Sendable {
         let hasNormals = (nxi != nil && nyi != nil && nzi != nil)
         let hasColors = (ri != nil && gi != nil && bi != nil)
 
+        let lines = body.split(whereSeparator: \.isNewline)
+        let vertexReserve = min(vertexCount, lines.count)
+        let remainingLines = max(0, lines.count - vertexReserve)
+        let (faceTimesThree, faceOverflow) = faceCount.multipliedReportingOverflow(by: 3)
+        let (remTimesThree, remOverflow) = remainingLines.multipliedReportingOverflow(by: 3)
+        let maxFaceReserve = remOverflow ? Int.max : remTimesThree
+        let indexReserve = faceOverflow ? maxFaceReserve : min(faceTimesThree, maxFaceReserve)
+
         var vertices: [SIMD3<Float>] = []
         var normals: [SIMD3<Float>] = []
         var colors: [SIMD3<Float>] = []
         var indices: [UInt32] = []
-        let bodyByteCount = max(0, data.count)
-        let safeVertexReserve = min(vertexCount, bodyByteCount)
-        vertices.reserveCapacity(safeVertexReserve)
-        normals.reserveCapacity(safeVertexReserve)
-        colors.reserveCapacity(safeVertexReserve)
-        if faceCount > 0 {
-            let (requested, overflow) = faceCount.multipliedReportingOverflow(by: 3)
-            let safeFaceReserve = overflow ? bodyByteCount / 3 : min(requested, bodyByteCount / 3)
-            indices.reserveCapacity(max(0, safeFaceReserve))
-        }
+        vertices.reserveCapacity(vertexReserve)
+        normals.reserveCapacity(vertexReserve)
+        colors.reserveCapacity(vertexReserve)
+        indices.reserveCapacity(indexReserve)
 
-        let lines = body.split(whereSeparator: \.isNewline)
         var lineIdx = 0
         for _ in 0..<vertexCount {
             guard lineIdx < lines.count else { break }
@@ -586,7 +630,7 @@ public final class CADTrackingMesh: @unchecked Sendable {
             faceVerts.reserveCapacity(nVerts)
             var validFace = true
             for t in 0..<nVerts {
-                guard let idx = UInt32(cols[1 + t]), Int(idx) < vertexCount else {
+                guard let idx = UInt32(cols[1 + t]), Int(idx) < vertices.count else {
                     validFace = false
                     break
                 }

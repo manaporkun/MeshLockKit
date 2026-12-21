@@ -20,4 +20,13 @@ final class CropBufferTests: XCTestCase {
         XCTAssertEqual(batch[0], 0.25)
         XCTAssertEqual(batch[[15, 5, 159, 159] as [NSNumber]], 0.75)
     }
+
+    func testTiledRenderPackUniformsLayoutAndPassCounts() {
+        XCTAssertEqual(MemoryLayout<TiledRenderPackUniforms>.size, 32)
+        XCTAssertEqual(MemoryLayout<TiledRenderPackUniforms>.stride, 32)
+        XCTAssertEqual(MemoryLayout<SIMD4<Float>>.stride, 16)
+        XCTAssertEqual(MetalCropRenderer.stage0AtlasTileCols, 4)
+        let counts = Stage0PassCounts(renderEncoders: 1, computeEncoders: 1)
+        XCTAssertEqual(counts.totalEncoders, 2)
+    }
 }

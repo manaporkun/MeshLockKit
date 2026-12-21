@@ -173,14 +173,15 @@ extension MetalCropRenderer {
             }
             let statsCount = 12
             memset(rerankStatsBuffer.contents(), 0, maxBatch * statsCount * MemoryLayout<UInt32>.stride)
-            guard let enc = cmd.makeComputeCommandEncoder() else {
+            guard let depthTex = frame.depthTex,
+                  let enc = cmd.makeComputeCommandEncoder() else {
                 throw RenderError.batchEncodingFailed
             }
             enc.setComputePipelineState(rerankPipeline)
             enc.setBuffer(renderBuf, offset: 0, index: 0)
             enc.setBuffer(obsBuf, offset: 0, index: 1)
             enc.setBuffer(rerankStatsBuffer, offset: 0, index: 2)
-            enc.setTexture(frame.depthTex, index: 0)
+            enc.setTexture(depthTex, index: 0)
             enc.setTexture(frame.foregroundMaskTexture ?? defaultFgMaskTex, index: 1)
             let statsTgSize = MTLSize(width: 16, height: 16, depth: 1)
             let statsTgCount = MTLSize(
@@ -301,14 +302,46 @@ extension MetalCropRenderer {
         return decodeRerankComponents(handle, mesh: mesh, frame: frame)
     }
 
-    /// Keep the full raster for correct visibility but pack only the 400
-    /// samples used by translation search. The other pixels and observation
-    /// buffer are stale until the next complete neural crop.
+    /// Encode Stage 0 tiled render + render-only pack into `slot` and commit without waiting.
+    /// Never binds or writes `obsBatchBuffer` or observed camera textures.
+    func startRenderOnlyBatchTiled(
+        mesh: CADTrackingMesh,
+        frame: GPUFrameSnapshot,
+        posesCentered: [simd_float4x4],
+        cropRatio: Float,
+        zInvalidThreshold: Float,
+        bufferSet: CropBufferSet = .refine,
+        slot: Int = 0,
+        searchOnly: Bool = false
+    ) throws -> PackedBatchHandle {
+        let count = posesCentered.count
+        guard (1...maxBatch).contains(count),
+              !searchOnly || size == 160,
+              let cmd = commandQueue.makeCommandBuffer() else {
+            throw RenderError.batchEncodingFailed
+        }
+        let (renderBuf, _) = try cropBuffers(for: bufferSet, slot: slot)
+        try renderBatchCropsTiled(
+            mesh: mesh, frame: frame, posesCentered: posesCentered,
+            cropRatio: cropRatio, zInvalidThreshold: zInvalidThreshold,
+            searchOnly: searchOnly, renderBuf: renderBuf, cmd: cmd
+        )
+        cmd.commit()
+        return PackedBatchHandle(
+            commandBuffer: cmd, slot: slot, bufferSet: bufferSet,
+            paddedCount: count, rerankPoses: nil,
+            rerankCropRatio: 1.1, hasForegroundMask: false
+        )
+    }
+
+    /// Render the batch into the 4x4 Stage 0 tiled atlas in one render pass and
+    /// pack only the 400 translation-search samples per pose in one compute pass.
+    /// Unsampled pixels and `obsBatchBuffer` remain untouched until the next full crop.
     func renderAndSearchTranslations(
         mesh: CADTrackingMesh, frame: GPUFrameSnapshot, poses: [simd_float4x4],
         cropRatio: Float, seed: SIMD3<Float>, sphere: Bool, culling: FastPoseCulling
     ) throws -> [SIMD4<Float>] {
-        let packed = try startPackBatch(
+        let packed = try startRenderOnlyBatchTiled(
             mesh: mesh, frame: frame, posesCentered: poses, cropRatio: cropRatio,
             zInvalidThreshold: 0.1, searchOnly: true
         )
@@ -342,6 +375,7 @@ extension MetalCropRenderer {
         let stride = MemoryLayout<SIMD4<Float>>.stride
         guard supportsTranslationSearch(), let pipeline = translationPipeline,
               let results = translationResults,
+              let depthTex = frame.depthTex,
               let cmd = commandQueue.makeCommandBuffer(),
               let enc = cmd.makeComputeCommandEncoder() else {
             throw RenderError.batchEncodingFailed
@@ -359,7 +393,7 @@ extension MetalCropRenderer {
         case .guided: appearance = 3
         }
         enc.setComputePipelineState(pipeline)
-        enc.setTexture(frame.depthTex, index: 0)
+        enc.setTexture(depthTex, index: 0)
         enc.setTexture(frame.yTex, index: 1)
         enc.setTexture(frame.foregroundMaskTexture ?? defaultFgMaskTex, index: 2)
         enc.setTexture(frame.cbcrTex, index: 3)
@@ -399,7 +433,8 @@ extension MetalCropRenderer {
         let statsCount = 12
         memset(rerankStatsBuffer.contents(), 0, maxBatch * statsCount * MemoryLayout<UInt32>.stride)
         let hasForegroundMask = frame.foregroundMaskTexture != nil
-        guard let cmd = commandQueue.makeCommandBuffer(),
+        guard let depthTex = frame.depthTex,
+              let cmd = commandQueue.makeCommandBuffer(),
               let enc = cmd.makeComputeCommandEncoder() else {
             throw RenderError.batchEncodingFailed
         }
@@ -407,7 +442,7 @@ extension MetalCropRenderer {
         enc.setBuffer(renderBatchBuffer, offset: 0, index: 0)
         enc.setBuffer(obsBatchBuffer, offset: 0, index: 1)
         enc.setBuffer(rerankStatsBuffer, offset: 0, index: 2)
-        enc.setTexture(frame.depthTex, index: 0)
+        enc.setTexture(depthTex, index: 0)
         enc.setTexture(frame.foregroundMaskTexture ?? defaultFgMaskTex, index: 1)
         let tgSize = MTLSize(width: 16, height: 16, depth: 1)
         let tgCount = MTLSize(width: (size + 15) / 16, height: (size + 15) / 16, depth: 1)

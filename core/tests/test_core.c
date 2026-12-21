@@ -4,6 +4,7 @@
  * DINOv2CadDetector.swift and TrackerHandoff.swift. */
 #include "meshlock.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -369,6 +370,77 @@ static void test_hybrid_rotations(void) {
         }
         CHECK(ok);
         CHECK_NEAR(mlk_rotation_angle_deg(expanded, expanded + 9), 90.0f, 0.1f);
+
+        /* Edge cases: zero priors, clamped twists, and NULL capacity query. */
+        n_exp = -1;
+        CHECK(mlk_expand_viewpoint_priors(NULL, 0, 4, NULL, 0, &n_exp) == MLK_OK);
+        CHECK(n_exp == 0);
+        n_exp = -1;
+        CHECK(mlk_expand_viewpoint_priors(prior, 1, 0, expanded, 4, &n_exp) ==
+              MLK_OK);
+        CHECK(n_exp == 1);
+        n_exp = -1;
+        CHECK(mlk_expand_viewpoint_priors(prior, 1, 4, NULL, 0, &n_exp) ==
+              MLK_ERR_BUFFER_TOO_SMALL);
+        CHECK(n_exp == 4);
+
+        /* Overflow and negative capacity guards. */
+        {
+            float priors2[2 * 9];
+            float sentinel[4 * 9];
+            int k;
+            memcpy(priors2, prior, sizeof(prior));
+            memcpy(priors2 + 9, prior, sizeof(prior));
+            for (k = 0; k < 4 * 9; k++) sentinel[k] = 42.0f;
+            n_exp = -1;
+            CHECK(mlk_expand_viewpoint_priors(priors2, 2, 1073741824, sentinel,
+                                              4, &n_exp) ==
+                  MLK_ERR_INVALID_ARG);
+            CHECK(mlk_expand_viewpoint_priors(priors2, INT_MAX, 2, sentinel, 4,
+                                              &n_exp) == MLK_ERR_INVALID_ARG);
+            CHECK(mlk_expand_viewpoint_priors(prior, 1, 4, sentinel, -1,
+                                              &n_exp) == MLK_ERR_INVALID_ARG);
+            CHECK(mlk_expand_viewpoint_priors(NULL, 0, 4, NULL, -1, &n_exp) ==
+                  MLK_ERR_INVALID_ARG);
+            CHECK_NEAR(sentinel[0], 42.0f, 0.0f);
+        }
+    }
+
+    /* Capacity overflow and negative-input guards. */
+    CHECK(mlk_hybrid_rotation_capacity(2, 1073741824, 0, 0, 1) == 0);
+    CHECK(mlk_hybrid_rotation_capacity(INT_MAX, 2, 0, 0, 1) == 0);
+    CHECK(mlk_hybrid_rotation_capacity(0, 1, 0, 2, 1073741824) == 0);
+    CHECK(mlk_hybrid_rotation_capacity(INT_MAX, 1, 1, 0, 1) == 0);
+    CHECK(mlk_hybrid_rotation_capacity(INT_MAX - 1, 1, 1, 1, 1) == 0);
+    CHECK(mlk_hybrid_rotation_capacity(INT_MAX - 2, 1, 1, 1, 1) == INT_MAX);
+    CHECK(mlk_hybrid_rotation_capacity(-1, 1, 0, 0, 1) == 0);
+    CHECK(mlk_hybrid_rotation_capacity(0, 1, -1, 0, 1) == 0);
+    CHECK(mlk_hybrid_rotation_capacity(0, 1, 0, -1, 1) == 0);
+
+    /* mlk_make_hybrid_rotations must reject overflowing total capacities
+     * before looping (preventing signed int overflow in bank_append). */
+    {
+        float prior[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        float sentinel[4 * 9];
+        int k, ov_count = -7;
+        for (k = 0; k < 4 * 9; k++) sentinel[k] = 19.0f;
+        CHECK(mlk_make_hybrid_rotations(up, 0, 0, 1, prior, 2, 1073741824,
+                                        sentinel, 4, &ov_count) ==
+              MLK_ERR_INVALID_ARG);
+        CHECK(mlk_make_hybrid_rotations(up, 0, 0, 1, prior, INT_MAX, 2,
+                                        sentinel, 4, &ov_count) ==
+              MLK_ERR_INVALID_ARG);
+        CHECK(mlk_make_hybrid_rotations(up, 0, 2, 1073741824, NULL, 0, 1,
+                                        sentinel, 4, &ov_count) ==
+              MLK_ERR_INVALID_ARG);
+        CHECK(mlk_make_hybrid_rotations(up, INT_MAX, 1, 1, NULL, 0, 1,
+                                        sentinel, 4, &ov_count) ==
+              MLK_ERR_INVALID_ARG);
+        CHECK(mlk_make_hybrid_rotations(up, 1, 1, 1, prior, INT_MAX - 1, 1,
+                                        sentinel, 4, &ov_count) ==
+              MLK_ERR_INVALID_ARG);
+        CHECK(ov_count == -7);
+        CHECK_NEAR(sentinel[0], 19.0f, 0.0f);
     }
 
     /* Sensor prior: k=0 is identity mapping; k=1 is RotZ(-90 deg) * R. */
@@ -660,14 +732,147 @@ static void test_rerank(void) {
     CHECK(mlk_rerank_components(rin, oin, poses, 3, 0.2f, comps) == MLK_OK);
     CHECK_NEAR(comps[0].inlier_fraction, 1.0f, 1e-6f);
     CHECK_NEAR(comps[0].depth_score, 1.0f, 1e-6f);
-    CHECK(comps[0].edge_score > 0.3f); /* Sobel step edge on silhouette */
+    /* Exact reference edge_score for [60,100)x[60,100) step edge:
+     * 152 side pixels have Sobel mag = 0.5, 4 corner pixels have
+     * mag = sqrt(0.375^2 + 0.375^2). */
+    {
+        float side_mag = 0.5f;
+        float corner_mag = sqrtf(0.375f * 0.375f + 0.375f * 0.375f);
+        float expected_edge = (float)((152.0 * tanh((double)side_mag * 3.0) +
+                                       4.0 * tanh((double)corner_mag * 3.0)) /
+                                      156.0);
+        CHECK(comps[0].edge_count == 156);
+        CHECK_NEAR(comps[0].edge_score, expected_edge, 1e-6f);
+    }
     CHECK(comps[0].fg_count == 1600);
     CHECK_NEAR(comps[1].occluded_fraction, 1.0f, 1e-6f);
     CHECK_NEAR(comps[1].depth_score, 0.0f, 1e-6f);  /* occluder is FREE */
+    CHECK(comps[1].edge_count == 0);
     CHECK_NEAR(comps[1].edge_score, 0.0f, 1e-6f);   /* boundary occluded */
     CHECK_NEAR(comps[2].violation_fraction, 1.0f, 1e-6f);
     CHECK_NEAR(comps[2].depth_score, -1.6f, 1e-5f); /* 1.6x penalty */
     CHECK(comps[1].depth_score > comps[2].depth_score);
+
+    /* Crop-border silhouette pixels (both top-left [0,10)x[0,10) and
+     * bottom-right [150,160)x[150,160)) with non-grayscale RGB inputs and
+     * partial boundary occlusion, checked against an independent dense
+     * luma+Sobel reference. */
+    {
+        static float ref_gray[PLANE];
+        int x, y;
+        /* Case A: top-left [0,10)x[0,10) with non-grayscale RGB gradient and
+         * partial occlusion on y == 9 boundary (10 pixels occluded, 26 visible). */
+        memset(rin, 0, 6 * PLANE * sizeof(float));
+        memset(oin, 0, 6 * PLANE * sizeof(float));
+        for (y = 0; y < 160; y++) {
+            for (x = 0; x < 160; x++) {
+                size_t idx = (size_t)y * 160 + (size_t)x;
+                float r = (float)((x * 7 + y * 3) % 17) / 16.0f;
+                float g = (float)((x * 5 + y * 11) % 19) / 18.0f;
+                float bv = (float)((x * 13 + y * 2) % 23) / 22.0f;
+                oin[0 * PLANE + idx] = r;
+                oin[1 * PLANE + idx] = g;
+                oin[2 * PLANE + idx] = bv;
+                ref_gray[idx] = 0.299f * r + 0.587f * g + 0.114f * bv;
+            }
+        }
+        for (y = 0; y < 10; y++) {
+            for (x = 0; x < 10; x++) {
+                size_t idx = (size_t)y * 160 + (size_t)x;
+                rin[3 * PLANE + idx] = 0.1f;
+                oin[3 * PLANE + idx] = 0.1f;
+                oin[5 * PLANE + idx] = (y == 9) ? -1.0f : 0.0f; /* dz=-0.10m on y==9 */
+            }
+        }
+        {
+            double ref_sum = 0.0;
+            int ref_n = 0;
+            for (y = 0; y < 10; y++) {
+                for (x = 0; x < 10; x++) {
+                    int is_bnd = (x == 0 || y == 0 || x == 9 || y == 9);
+                    float g[9], gx, gy, mag;
+                    int gi = 0, dx, dy;
+                    if (!is_bnd || y == 9) continue;
+                    for (dy = -1; dy <= 1; dy++) {
+                        for (dx = -1; dx <= 1; dx++) {
+                            int cx = x + dx < 0 ? 0 : (x + dx > 159 ? 159 : x + dx);
+                            int cy = y + dy < 0 ? 0 : (y + dy > 159 ? 159 : y + dy);
+                            g[gi++] = ref_gray[(size_t)cy * 160 + (size_t)cx];
+                        }
+                    }
+                    gx = (-g[0] - 2.0f * g[3] - g[6] + g[2] + 2.0f * g[5] + g[8]) * 0.125f;
+                    gy = (-g[0] - 2.0f * g[1] - g[2] + g[6] + 2.0f * g[7] + g[8]) * 0.125f;
+                    mag = sqrtf(gx * gx + gy * gy);
+                    ref_sum += tanh((double)mag * 3.0);
+                    ref_n++;
+                }
+            }
+            CHECK(mlk_rerank_components(rin, oin, poses, 1, 0.2f, comps) == MLK_OK);
+            CHECK(comps[0].fg_count == 100);
+            CHECK(comps[0].edge_count == 26);
+            CHECK(ref_n == 26);
+            CHECK_NEAR(comps[0].edge_score, (float)(ref_sum / (double)ref_n), 0.0f);
+        }
+
+        /* Case B: bottom-right [150,160)x[150,160) exercises cx/cy clamping at S-1. */
+        memset(rin, 0, 6 * PLANE * sizeof(float));
+        memset(oin + 3 * PLANE, 0, 3 * PLANE * sizeof(float));
+        for (y = 150; y < 160; y++) {
+            for (x = 150; x < 160; x++) {
+                size_t idx = (size_t)y * 160 + (size_t)x;
+                rin[3 * PLANE + idx] = 0.1f;
+                oin[3 * PLANE + idx] = 0.1f;
+                oin[5 * PLANE + idx] = 0.0f;
+            }
+        }
+        {
+            double ref_sum = 0.0;
+            int ref_n = 0;
+            for (y = 150; y < 160; y++) {
+                for (x = 150; x < 160; x++) {
+                    int is_bnd = (x == 150 || y == 150 || x == 159 || y == 159);
+                    float g[9], gx, gy, mag;
+                    int gi = 0, dx, dy;
+                    if (!is_bnd) continue;
+                    for (dy = -1; dy <= 1; dy++) {
+                        for (dx = -1; dx <= 1; dx++) {
+                            int cx = x + dx < 0 ? 0 : (x + dx > 159 ? 159 : x + dx);
+                            int cy = y + dy < 0 ? 0 : (y + dy > 159 ? 159 : y + dy);
+                            g[gi++] = ref_gray[(size_t)cy * 160 + (size_t)cx];
+                        }
+                    }
+                    gx = (-g[0] - 2.0f * g[3] - g[6] + g[2] + 2.0f * g[5] + g[8]) * 0.125f;
+                    gy = (-g[0] - 2.0f * g[1] - g[2] + g[6] + 2.0f * g[7] + g[8]) * 0.125f;
+                    mag = sqrtf(gx * gx + gy * gy);
+                    ref_sum += tanh((double)mag * 3.0);
+                    ref_n++;
+                }
+            }
+            CHECK(mlk_rerank_components(rin, oin, poses, 1, 0.2f, comps) == MLK_OK);
+            CHECK(comps[0].edge_count == 36);
+            CHECK(ref_n == 36);
+            CHECK_NEAR(comps[0].edge_score, (float)(ref_sum / (double)ref_n), 0.0f);
+        }
+
+        /* Case C: fewer than 12 visible boundary pixels -> edge_score == 0.0f. */
+        for (y = 150; y < 160; y++) {
+            for (x = 150; x < 160; x++) {
+                size_t idx = (size_t)y * 160 + (size_t)x;
+                int is_bnd = (x == 150 || y == 150 || x == 159 || y == 159);
+                /* Keep only 10 boundary pixels (y == 150) unoccluded. */
+                if (is_bnd && y != 150) oin[5 * PLANE + idx] = -1.0f;
+            }
+        }
+        CHECK(mlk_rerank_components(rin, oin, poses, 1, 0.2f, comps) == MLK_OK);
+        CHECK(comps[0].edge_count == 10);
+        CHECK_NEAR(comps[0].edge_score, 0.0f, 0.0f);
+    }
+
+    /* Restore b0/b1/b2 for mlk_rerank_fuse checks below. */
+    fill_rerank_pair(rin, oin, 0.0f, 1);
+    fill_rerank_pair(rin + 6 * PLANE, oin + 6 * PLANE, -0.10f, 0);
+    fill_rerank_pair(rin + 12 * PLANE, oin + 12 * PLANE, 0.10f, 0);
+    CHECK(mlk_rerank_components(rin, oin, poses, 3, 0.2f, comps) == MLK_OK);
 
     /* Fuse: gate at tz=0.5 with full coverage =
      * clip((1.05-.5)/.65)=0.84615 * clip(1.6)=1 -> 0.84615. Winner b0. */

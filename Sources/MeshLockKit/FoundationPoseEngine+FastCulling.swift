@@ -37,8 +37,8 @@ extension FoundationPoseEngine {
             && c.violationFraction <= 0.10 && c.edgeScore >= 0.18
     }
 
-    /// Reuse one render for all camera rolls of a view. Keep only the best
-    /// translation per rotation so nearby offsets cannot inflate consensus.
+    /// Reuse one tiled Stage 0 render pass per batch for all camera rolls of a view.
+    /// Keep only the best translation per rotation so nearby offsets cannot inflate consensus.
     func rankOrientationsScored(
         frame: GPUFrameSnapshot, seed: SIMD3<Float>, gravity: SIMD3<Float>, sphere: Bool,
         culling: FastPoseCulling = .disabled

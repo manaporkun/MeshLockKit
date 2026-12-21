@@ -1,6 +1,7 @@
 /* Pose math + rotation hypothesis bank. See meshlock.h. */
 #include "meshlock.h"
 
+#include <limits.h>
 #include <math.h>
 #include <string.h>
 
@@ -170,10 +171,14 @@ mlk_status mlk_expand_viewpoint_priors(const float *priors, int prior_count,
                                        int twists, float *out_rots,
                                        int out_capacity, int *out_count) {
     int tw, total, n = 0, i, s;
-    if (!out_count || prior_count < 0 || (prior_count > 0 && !priors)) {
+    if (!out_count || prior_count < 0 || (prior_count > 0 && !priors) ||
+        out_capacity < 0) {
         return MLK_ERR_INVALID_ARG;
     }
     tw = twists < 1 ? 1 : twists;
+    if (prior_count > INT_MAX / tw) {
+        return MLK_ERR_INVALID_ARG;
+    }
     total = prior_count * tw;
     *out_count = total;
     if (total == 0) return MLK_OK;
@@ -196,13 +201,34 @@ void mlk_sensor_prior_rotation(const float template_R[9], uint32_t rotation90cw,
     mlk_mat3_mul(rz, template_R, out_R);
 }
 
+static int hybrid_rotation_capacity_checked(int prior_count,
+                                            int prior_inplane_steps,
+                                            int upright_yaws, int sphere_views,
+                                            int inplane_steps, int *out_cap) {
+    int tw = prior_inplane_steps < 1 ? 1 : prior_inplane_steps;
+    int ip = inplane_steps < 1 ? 1 : inplane_steps;
+    int prior_total, sphere_total, sum;
+    if (prior_count < 0 || upright_yaws < 0 || sphere_views < 0) return 0;
+    if (prior_count > INT_MAX / tw) return 0;
+    prior_total = prior_count * tw;
+    if (sphere_views > INT_MAX / ip) return 0;
+    sphere_total = sphere_views * ip;
+    if (prior_total > INT_MAX - upright_yaws) return 0;
+    sum = prior_total + upright_yaws;
+    if (sum > INT_MAX - sphere_total) return 0;
+    *out_cap = sum + sphere_total;
+    return 1;
+}
+
 int mlk_hybrid_rotation_capacity(int prior_count, int prior_inplane_steps,
                                  int upright_yaws, int sphere_views,
                                  int inplane_steps) {
-    int tw = prior_inplane_steps < 1 ? 1 : prior_inplane_steps;
-    int ip = inplane_steps < 1 ? 1 : inplane_steps;
-    if (prior_count < 0 || upright_yaws < 0 || sphere_views < 0) return 0;
-    return prior_count * tw + upright_yaws + sphere_views * ip;
+    int cap = 0;
+    return hybrid_rotation_capacity_checked(prior_count, prior_inplane_steps,
+                                            upright_yaws, sphere_views,
+                                            inplane_steps, &cap)
+               ? cap
+               : 0;
 }
 
 /* Append R unless dedupe is on and it lies within 8 deg of a kept one
@@ -221,7 +247,7 @@ static void bank_append(float *out_rots, int out_capacity, int dedupe,
         }
     }
     if (*kept < out_capacity) memcpy(out_rots + (size_t)(*kept) * 9, R, 9 * sizeof(float));
-    (*kept)++;
+    if (*kept < INT_MAX) (*kept)++;
 }
 
 mlk_status mlk_make_hybrid_rotations(const float gravity_up_cv[3],
@@ -230,13 +256,17 @@ mlk_status mlk_make_hybrid_rotations(const float gravity_up_cv[3],
                                      int prior_count, int prior_inplane_steps,
                                      float *out_rots, int out_capacity,
                                      int *out_count) {
-    int dedupe, kept = 0, i, s;
+    int dedupe, kept = 0, max_total = 0, i, s;
     float up[3], ref[3], bx[3], by[3], base_up[9];
     if (!gravity_up_cv || !out_count || upright_yaws < 0 || sphere_views < 0 ||
         prior_count < 0 || (prior_count > 0 && !prior_rots) || out_capacity < 0 ||
-        (out_capacity > 0 && !out_rots)) {
+        (out_capacity > 0 && !out_rots) ||
+        !hybrid_rotation_capacity_checked(prior_count, prior_inplane_steps,
+                                          upright_yaws, sphere_views,
+                                          inplane_steps, &max_total)) {
         return MLK_ERR_INVALID_ARG;
     }
+    (void)max_total;
     dedupe = prior_count > 0;
 
     /* 0. Viewpoint priors x in-plane twists. */

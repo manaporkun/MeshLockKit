@@ -193,14 +193,16 @@ final class FoundationPoseEngine: @unchecked Sendable {
         depthBuffer: CVPixelBuffer,
         K: simd_float3x3,
         arkitWorldFromCam: simd_float4x4,
-        timestamp: TimeInterval
+        timestamp: TimeInterval,
+        includeDepth: Bool = true
     ) -> GPUFrameSnapshot? {
         renderer.makeFrameSnapshot(
             rgbBuffer: rgbBuffer,
             depthBuffer: depthBuffer,
             K: K,
             arkitWorldFromCam: arkitWorldFromCam,
-            timestamp: timestamp
+            timestamp: timestamp,
+            includeDepth: includeDepth
         )
     }
 

@@ -260,7 +260,8 @@ MLK_API void mlk_sensor_prior_rotation(const float template_R[9],
                                        uint32_t rotation90cw, float out_R[9]);
 
 /* Upper bound on rotations mlk_make_hybrid_rotations can emit:
- * prior_count*prior_inplane_steps + upright_yaws + sphere_views*inplane. */
+ * prior_count*prior_inplane_steps + upright_yaws + sphere_views*inplane.
+ * Returns 0 if any count is negative or if the result would overflow int. */
 MLK_API int mlk_hybrid_rotation_capacity(int prior_count, int prior_inplane_steps,
                                          int upright_yaws, int sphere_views,
                                          int inplane_steps);
