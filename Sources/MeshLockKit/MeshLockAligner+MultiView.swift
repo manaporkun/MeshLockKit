@@ -1,6 +1,19 @@
 import Foundation
 import simd
 
+struct MultiViewZoneCandidate: Equatable, Sendable {
+    let zoneIndex: Int
+    let referenceScore: Float
+    let supportMeanScore: Float
+    let combinedScore: Float
+}
+
+private struct MultiViewAttemptOutcome {
+    let result: MultiViewAlignmentResult?
+    let fallbackReason: String?
+}
+
+
 private struct MultiViewActiveView {
     let inputIndex: Int
     let positioned: PositionedRGBDFrame
@@ -147,6 +160,89 @@ extension MeshLockAligner {
             snapshots.append(snapshot)
         }
 
+        if cadZones.count >= 2, let fullMesh = activeMesh,
+           let fullBank = fullTemplateBank,
+           fullMesh.diameter > CADZonePartitionConfig.default.directZoneRoutingDiameterMeters {
+            let routed = try alignMultiViewViaLargeCADZones(
+                localFrames: localFrames,
+                snapshots: snapshots,
+                localInputIndices: localInputIndices,
+                reference: reference,
+                referenceIndex: referenceIndex,
+                relativeTransforms: relativeTransforms,
+                relativeRotations: relativeRotations,
+                baselineByLocal: baselineByLocal,
+                orbitByLocal: orbitByLocal,
+                fullMesh: fullMesh,
+                fullBank: fullBank,
+                config: config,
+                progress: progress,
+                shouldCancel: shouldCancel,
+                start: start,
+                detector: detector,
+                renderer: renderer,
+                engine: engine
+            )
+            if let ready = routed.result, ready.alignment.grade == .trackerReady {
+                return ready
+            }
+            if let fallback = try singleFrameFallback(
+                reason: routed.fallbackReason ?? "large_zone_multiview_not_ready"
+            ) {
+                return fallback
+            }
+            return routed.result
+        }
+
+        let outcome = try attemptMultiViewOnActiveMesh(
+            localFrames: localFrames,
+            snapshots: snapshots,
+            localInputIndices: localInputIndices,
+            reference: reference,
+            referenceIndex: referenceIndex,
+            relativeTransforms: relativeTransforms,
+            relativeRotations: relativeRotations,
+            baselineByLocal: baselineByLocal,
+            orbitByLocal: orbitByLocal,
+            config: config,
+            progress: progress,
+            shouldCancel: shouldCancel,
+            start: start,
+            detector: detector,
+            renderer: renderer,
+            engine: engine
+        )
+        if let result = outcome.result {
+            return result
+        }
+        if let reason = outcome.fallbackReason {
+            return try singleFrameFallback(reason: reason)
+        }
+        return nil
+    }
+
+    private func attemptMultiViewOnActiveMesh(
+        localFrames: [PositionedRGBDFrame],
+        snapshots: [GPUFrameSnapshot],
+        localInputIndices: [Int],
+        reference: PositionedRGBDFrame,
+        referenceIndex: Int,
+        relativeTransforms: [simd_float4x4],
+        relativeRotations: [simd_float3x3],
+        baselineByLocal: [Float],
+        orbitByLocal: [Float],
+        config: MultiViewAlignmentConfig,
+        progress: ((Float) -> Void)?,
+        shouldCancel: (() -> Bool)?,
+        start: CFAbsoluteTime,
+        detector: DINOv2CadDetector,
+        renderer: MetalCropRenderer,
+        engine: FoundationPoseEngine
+    ) throws -> MultiViewAttemptOutcome {
+        let localCount = localFrames.count
+        let minBaseline = max(config.minBaselineMeters, 0)
+        let minOrbit = max(config.minOrbitDegrees, 0)
+        var activeViews: [MultiViewActiveView] = []
         // 2. Fast single-pass detector on every selected view + static-object guard.
         let proposalStart = CFAbsoluteTimeGetCurrent()
         let minPeak = configuration.resolvedMinimumDetectionScore(
@@ -189,7 +285,7 @@ extension MeshLockAligner {
         guard let refDetection = detections[0],
               refDetection.peakScore.isFinite,
               refDetection.peakScore >= minPeak else {
-            return nil
+            return MultiViewAttemptOutcome(result: nil, fallbackReason: nil)
         }
 
         func detectionPrimarySeed(_ det: DINOv2CadDetector.DetectionResult) -> SIMD3<Float>? {
@@ -228,7 +324,7 @@ extension MeshLockAligner {
             toleranceMeters: guardTolerance
         )
         if let reason = staticGuard.fallbackReason {
-            return try singleFrameFallback(reason: reason)
+            return MultiViewAttemptOutcome(result: nil, fallbackReason: reason)
         }
 
         // True viewing-ray parallax around the detected reference seed: also rejects
@@ -243,7 +339,7 @@ extension MeshLockAligner {
             )
         }
         guard !keptSupportingLocal.isEmpty else {
-            return try singleFrameFallback(reason: "no_supporting_detection")
+            return MultiViewAttemptOutcome(result: nil, fallbackReason: "no_supporting_detection")
         }
 
         let activeLocals = [0] + keptSupportingLocal
@@ -261,7 +357,7 @@ extension MeshLockAligner {
             ))
         }
         guard activeViews.count >= 2, activeViews[0].inputIndex == referenceIndex else {
-            return try singleFrameFallback(reason: "no_supporting_detection")
+            return MultiViewAttemptOutcome(result: nil, fallbackReason: "no_supporting_detection")
         }
 
         // World-space DINO viewpoint prior fusion (matching priors across >=2 views promoted).
@@ -316,7 +412,7 @@ extension MeshLockAligner {
             maxPoses: 16
         )
         guard !verificationBatch.isEmpty else {
-            return try singleFrameFallback(reason: "no_supporting_detection")
+            return MultiViewAttemptOutcome(result: nil, fallbackReason: "no_supporting_detection")
         }
         let proposalMs = (CFAbsoluteTimeGetCurrent() - proposalStart) * 1000.0
 
@@ -616,21 +712,227 @@ extension MeshLockAligner {
             "mv_consensus_credit": currentState.consensusCredited ? 1 : 0,
         ])
 
-        return MultiViewAlignmentResult(
-            alignment: alignment,
-            arkitWorldFromCAD: arkitWorld,
-            viewsSelected: activeViews.count,
-            maxBaselineMeters: maxBaseline,
-            maxOrbitDegrees: maxOrbit,
-            usedMultiViewVerification: true,
-            usedMultiViewEdgePolish: usedMultiViewEdgePolish,
-            fellBackToSingleFrame: false,
-            fallbackReason: nil,
-            perViewMetrics: perViewMetrics,
-            proposalMs: proposalMs,
-            verifyMs: verifyMs,
-            polishMs: polishMs,
-            elapsedMs: elapsedMs
+        return MultiViewAttemptOutcome(
+            result: MultiViewAlignmentResult(
+                alignment: alignment,
+                arkitWorldFromCAD: arkitWorld,
+                viewsSelected: activeViews.count,
+                maxBaselineMeters: maxBaseline,
+                maxOrbitDegrees: maxOrbit,
+                usedMultiViewVerification: true,
+                usedMultiViewEdgePolish: usedMultiViewEdgePolish,
+                fellBackToSingleFrame: false,
+                fallbackReason: nil,
+                perViewMetrics: perViewMetrics,
+                proposalMs: proposalMs,
+                verifyMs: verifyMs,
+                polishMs: polishMs,
+                elapsedMs: elapsedMs
+            ),
+            fallbackReason: nil
         )
+    }
+
+    private func alignMultiViewViaLargeCADZones(
+        localFrames: [PositionedRGBDFrame],
+        snapshots: [GPUFrameSnapshot],
+        localInputIndices: [Int],
+        reference: PositionedRGBDFrame,
+        referenceIndex: Int,
+        relativeTransforms: [simd_float4x4],
+        relativeRotations: [simd_float3x3],
+        baselineByLocal: [Float],
+        orbitByLocal: [Float],
+        fullMesh: CADTrackingMesh,
+        fullBank: CADTemplateBank,
+        config: MultiViewAlignmentConfig,
+        progress: ((Float) -> Void)?,
+        shouldCancel: (() -> Bool)?,
+        start: CFAbsoluteTime,
+        detector: DINOv2CadDetector,
+        renderer: MetalCropRenderer,
+        engine: FoundationPoseEngine
+    ) throws -> MultiViewAttemptOutcome {
+        var referenceScores: [DINOv2CadDetector.ZoneRoutingScore] = []
+        var supportingScores: [[DINOv2CadDetector.ZoneRoutingScore]] = []
+        supportingScores.reserveCapacity(max(0, localFrames.count - 1))
+        for index in 0..<localFrames.count {
+            try checkCancellation(shouldCancel)
+            let scored = try detector.scoreZonesSinglePass(
+                zones: cadZones,
+                includeActiveFullBank: false,
+                gpuFrame: snapshots[index],
+                depthBuffer: localFrames[index].frame.depthBuffer,
+                renderer: renderer,
+                rotation90CW: localFrames[index].frame.rotation90CW
+            ).zoneScores
+            if index == 0 {
+                referenceScores = scored
+            } else {
+                supportingScores.append(scored)
+            }
+        }
+        let candidates = Self.rankMultiViewZoneCandidates(
+            referenceScores: referenceScores,
+            supportingScores: supportingScores,
+            maxCandidates: 2
+        )
+        guard !candidates.isEmpty else {
+            logger?.log(.info, category: .detect, "Multi-view large-CAD zone router found no candidate")
+            return MultiViewAttemptOutcome(result: nil, fallbackReason: "no_large_zone_candidate")
+        }
+        var bestResult: MultiViewAlignmentResult?
+        var firstFallbackReason: String?
+        for (candidateRank, candidate) in candidates.enumerated() {
+            try checkCancellation(shouldCancel)
+            guard candidate.zoneIndex >= 0, candidate.zoneIndex < cadZones.count else { continue }
+            let preparedZone = cadZones[candidate.zoneIndex]
+            do {
+                let outcome = try Self.withRestoredState(
+                    apply: {
+                        try detector.applyTemplateBank(
+                            .precomputed(preparedZone.templateBank),
+                            mesh: preparedZone.zone.mesh,
+                            renderer: renderer
+                        )
+                        engine.setActiveMesh(preparedZone.zone.mesh)
+                    },
+                    restore: {
+                        engine.setActiveMesh(fullMesh)
+                        try? detector.applyTemplateBank(
+                            .precomputed(fullBank), mesh: fullMesh, renderer: renderer
+                        )
+                    },
+                    body: {
+                        try attemptMultiViewOnActiveMesh(
+                            localFrames: localFrames,
+                            snapshots: snapshots,
+                            localInputIndices: localInputIndices,
+                            reference: reference,
+                            referenceIndex: referenceIndex,
+                            relativeTransforms: relativeTransforms,
+                            relativeRotations: relativeRotations,
+                            baselineByLocal: baselineByLocal,
+                            orbitByLocal: orbitByLocal,
+                            config: config,
+                            progress: progress,
+                            shouldCancel: shouldCancel,
+                            start: start,
+                            detector: detector,
+                            renderer: renderer,
+                            engine: engine
+                        )
+                    }
+                )
+                if let result = outcome.result {
+                    let isBetter: Bool
+                    if let current = bestResult {
+                        if result.alignment.grade == .trackerReady && current.alignment.grade != .trackerReady {
+                            isBetter = true
+                        } else if result.alignment.grade == current.alignment.grade {
+                            isBetter = MultiViewLogic.isBetterMultiViewCandidate(
+                                effectiveGradeA: result.alignment.grade,
+                                qualityA: result.alignment.quality,
+                                effectiveGradeB: current.alignment.grade,
+                                qualityB: current.alignment.quality
+                            )
+                        } else {
+                            isBetter = false
+                        }
+                    } else {
+                        isBetter = true
+                    }
+                    if isBetter { bestResult = result }
+                    logger?.log(.info, category: .handoff, "Multi-view large-CAD zone [\(preparedZone.zone.name)] -> \(result.alignment.grade.rawValue)", metrics: [
+                        "mv_zone_rank": Double(candidateRank),
+                        "mv_zone_score": Double(candidate.combinedScore),
+                        "mv_zone_id": Double(preparedZone.zone.id),
+                        "mv_zone_count": Double(cadZones.count),
+                        "mv_zone_ready": result.alignment.grade == .trackerReady ? 1 : 0,
+                        "mv_elapsed_ms": result.elapsedMs,
+                    ])
+                    if result.alignment.grade == .trackerReady {
+                        return MultiViewAttemptOutcome(result: result, fallbackReason: nil)
+                    }
+                } else if let reason = outcome.fallbackReason, firstFallbackReason == nil {
+                    firstFallbackReason = reason
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logger?.log(.info, category: .detect, "Multi-view large-CAD zone attempt skipped", metrics: [
+                    "mv_zone_rank": Double(candidateRank),
+                    "mv_zone_score": Double(candidate.combinedScore),
+                ])
+                continue
+            }
+        }
+        return MultiViewAttemptOutcome(
+            result: bestResult,
+            fallbackReason: firstFallbackReason ?? "large_zone_multiview_not_ready"
+        )
+    }
+
+    static func rankMultiViewZoneCandidates(
+        referenceScores: [DINOv2CadDetector.ZoneRoutingScore],
+        supportingScores: [[DINOv2CadDetector.ZoneRoutingScore]],
+        maxCandidates: Int = 2,
+        relativeFloor: Float = 0.70
+    ) -> [MultiViewZoneCandidate] {
+        guard maxCandidates > 0 else { return [] }
+        let supportMaps: [[Int: Float]] = supportingScores.map { scores in
+            var map: [Int: Float] = [:]
+            for score in scores where score.routingScore.isFinite {
+                map[score.zoneIndex] = score.routingScore
+            }
+            return map
+        }
+        var combined: [MultiViewZoneCandidate] = []
+        combined.reserveCapacity(referenceScores.count)
+        for ref in referenceScores {
+            guard ref.routingScore.isFinite, ref.rawPeakScore.isFinite, ref.rawPeakScore > -0.5 else { continue }
+            var supportSum: Float = 0
+            var supportCount = 0
+            for map in supportMaps {
+                if let value = map[ref.zoneIndex], value.isFinite {
+                    supportSum += value
+                    supportCount += 1
+                }
+            }
+            let supportMean = supportCount > 0 ? supportSum / Float(supportCount) : ref.routingScore
+            let score = 0.60 * ref.routingScore + 0.40 * supportMean
+            guard score.isFinite else { continue }
+            combined.append(MultiViewZoneCandidate(
+                zoneIndex: ref.zoneIndex,
+                referenceScore: ref.routingScore,
+                supportMeanScore: supportMean,
+                combinedScore: score
+            ))
+        }
+        combined.sort {
+            if $0.combinedScore != $1.combinedScore { return $0.combinedScore > $1.combinedScore }
+            if $0.referenceScore != $1.referenceScore { return $0.referenceScore > $1.referenceScore }
+            return $0.zoneIndex < $1.zoneIndex
+        }
+        guard let top = combined.first else { return [] }
+        var shortlist: [MultiViewZoneCandidate] = [top]
+        if maxCandidates > 1 {
+            let floor = top.combinedScore * relativeFloor
+            for candidate in combined.dropFirst() where shortlist.count < maxCandidates {
+                guard candidate.combinedScore >= floor else { break }
+                shortlist.append(candidate)
+            }
+        }
+        return shortlist
+    }
+
+    static func withRestoredState<R>(
+        apply: () throws -> Void,
+        restore: () -> Void,
+        body: () throws -> R
+    ) throws -> R {
+        defer { restore() }
+        try apply()
+        return try body()
     }
 }

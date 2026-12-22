@@ -492,4 +492,33 @@ final class LockQualityTests: XCTestCase {
         let distantPartialFit = metrics(score: -20.0, inlier: 0.40, violation: 0.20, edge: 0.22, distance: 2.39, agreement: 4)
         XCTAssertEqual(distantPartialFit.evaluateGrade(), .marginal)
     }
+
+    func testCatastrophicMismatchRejectsEvenWithSparseDepth() {
+        // Real Phase-1 wrong-CAD leak: Buggy scene vs Rover CAD had validDepth 0.10,
+        // inlier 0.053, violation 0.291 and previously graded Check Fit instead of rejected.
+        let sparseWrongCAD = metrics(
+            score: 41.8, inlier: 0.053, violation: 0.291, edge: 0.213,
+            validDepth: 0.10, distance: 1.34, agreement: 1
+        )
+        XCTAssertEqual(sparseWrongCAD.evaluateGrade(), .rejected)
+        XCTAssertTrue(sparseWrongCAD.diagnosticReasons.contains { $0.contains("(reject)") })
+
+        // Severe free-space violation with sparse depth also rejects.
+        let sparseFloating = metrics(
+            score: -10.0, inlier: 0.70, violation: 0.50, edge: 0.30,
+            validDepth: 0.10, distance: 0.80, agreement: 4
+        )
+        XCTAssertEqual(sparseFloating.evaluateGrade(), .rejected)
+        XCTAssertTrue(sparseFloating.diagnosticReasons.contains { $0.contains("(reject)") })
+
+        // Truly absent depth (< 0.05) remains marginal rather than claiming physical rejection.
+        let absentDepth = metrics(
+            score: -10.0, inlier: 0.05, violation: 0.50, edge: 0.30,
+            validDepth: 0.04, distance: 0.80, agreement: 4
+        )
+        XCTAssertEqual(absentDepth.evaluateGrade(), .marginal)
+        XCTAssertFalse(absentDepth.diagnosticReasons.contains { $0.contains("(reject)") })
+        // The existing sparse-depth contract for otherwise clean metrics is unchanged.
+        XCTAssertEqual(metrics(inlier: 0.80, violation: 0.03, validDepth: 0.10).evaluateGrade(), .marginal)
+    }
 }

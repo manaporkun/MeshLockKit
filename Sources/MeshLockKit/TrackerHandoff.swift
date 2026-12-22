@@ -59,13 +59,21 @@ public struct LockQualityMetrics: Codable, Equatable, Sendable {
         // Hard reject: CAD claims solid geometry where LiDAR clearly sees empty space behind it,
         // almost zero LiDAR points support the visible CAD surface, or OOD/weak multi-cue
         // mismatches indicate a wrong CAD or broken pose.
-        if validDepthFraction >= 0.20 {
+        //
+        // Catastrophic geometric mismatch (near-zero surface support or severe free-space
+        // violation) is still rejected when only sparse depth exists (0.05 <= validDepth < 0.20).
+        // Previously these checks were skipped below 0.20, letting a wrong-CAD Check Fit through
+        // with validDepth 0.10 and inlier 0.05. Truly missing depth (< 0.05) remains marginal.
+        let hasAnyDepthForReject = validDepthFraction >= 0.05
+        if hasAnyDepthForReject {
             if freeSpaceViolationFraction > maxRejectViol {
                 return .rejected
             }
             if visibleInlierFraction < 0.16 {
                 return .rejected
             }
+        }
+        if validDepthFraction >= 0.20 {
             // OOD positive ScoreNet mismatch (> 6.0) combined with any failed Ready physics gate
             // (beyond the narrow 1% borderline violation slack) must be rejected, never Check Fit.
             if scoreNetLogit > Self.borderlineMaxNeuralLogit
@@ -154,16 +162,17 @@ public struct LockQualityMetrics: Codable, Equatable, Sendable {
 
         var reasons: [String] = []
         let hasDepthForReject = validDepthFraction >= 0.20
+        let hasAnyDepthForReject = validDepthFraction >= 0.05
         if !(validDepthFraction >= 0.15) {
             reasons.append(String(format: "valid_depth %.2f<0.15", validDepthFraction))
         }
-        if freeSpaceViolationFraction > maxRejectViol {
+        if hasAnyDepthForReject && freeSpaceViolationFraction > maxRejectViol {
             reasons.append(String(format: "viol %.2f>%.2f(reject)", freeSpaceViolationFraction, maxRejectViol))
         } else if freeSpaceViolationFraction > maxReadyViol
                     && !borderlineViolationReady(maxReadyViol: maxReadyViol, minReadyInlier: minReadyInlier) {
             reasons.append(String(format: "viol %.2f>%.2f", freeSpaceViolationFraction, maxReadyViol))
         }
-        if hasDepthForReject && visibleInlierFraction < 0.16 {
+        if hasAnyDepthForReject && visibleInlierFraction < 0.16 {
             reasons.append(String(format: "inlier %.2f<0.16(reject)", visibleInlierFraction))
         } else if visibleInlierFraction < minReadyInlier {
             reasons.append(String(format: "inlier %.2f<%.2f", visibleInlierFraction, minReadyInlier))

@@ -302,4 +302,81 @@ final class LargeCADZoneTests: XCTestCase {
             ).isEmpty
         )
     }
+
+    // MARK: - Multi-view large-CAD zone routing and restoration
+
+    func testMultiViewZoneRankingPrefersJointlyVisibleZoneAndFiltersInvalid() {
+        let reference = [
+            DINOv2CadDetector.ZoneRoutingScore(zoneIndex: 0, routingScore: 0.35, rawPeakScore: 0.30, presenceScore: 0.30),
+            DINOv2CadDetector.ZoneRoutingScore(zoneIndex: 1, routingScore: 0.20, rawPeakScore: 0.18, presenceScore: 0.18),
+            DINOv2CadDetector.ZoneRoutingScore(zoneIndex: 2, routingScore: 0.30, rawPeakScore: 0.25, presenceScore: 0.25),
+            // Invalid raw peak must be filtered out even with the highest routing score.
+            DINOv2CadDetector.ZoneRoutingScore(zoneIndex: 3, routingScore: 0.90, rawPeakScore: -0.60, presenceScore: 0.0),
+        ]
+        let supportA = [
+            DINOv2CadDetector.ZoneRoutingScore(zoneIndex: 0, routingScore: 0.05, rawPeakScore: 0.05, presenceScore: 0.05),
+            DINOv2CadDetector.ZoneRoutingScore(zoneIndex: 1, routingScore: 0.34, rawPeakScore: 0.30, presenceScore: 0.30),
+            DINOv2CadDetector.ZoneRoutingScore(zoneIndex: 2, routingScore: 0.10, rawPeakScore: 0.10, presenceScore: 0.10),
+        ]
+        let supportB = [
+            DINOv2CadDetector.ZoneRoutingScore(zoneIndex: 0, routingScore: 0.05, rawPeakScore: 0.05, presenceScore: 0.05),
+            DINOv2CadDetector.ZoneRoutingScore(zoneIndex: 1, routingScore: 0.32, rawPeakScore: 0.28, presenceScore: 0.28),
+            DINOv2CadDetector.ZoneRoutingScore(zoneIndex: 2, routingScore: 0.10, rawPeakScore: 0.10, presenceScore: 0.10),
+        ]
+        // Combined: zone1 = 0.60*0.20 + 0.40*0.33 = 0.252; zone0 = 0.23; zone2 = 0.22.
+        let shortlist = MeshLockAligner.rankMultiViewZoneCandidates(
+            referenceScores: reference, supportingScores: [supportA, supportB], maxCandidates: 2
+        )
+        XCTAssertEqual(shortlist.map(\.zoneIndex), [1, 0])
+        XCTAssertEqual(shortlist[0].supportMeanScore, 0.33, accuracy: 1e-5)
+        XCTAssertFalse(shortlist.contains { $0.zoneIndex == 3 })
+        XCTAssertEqual(
+            MeshLockAligner.rankMultiViewZoneCandidates(
+                referenceScores: reference, supportingScores: [supportA, supportB], maxCandidates: 1
+            ).map(\.zoneIndex),
+            [1]
+        )
+        // Without supporting evidence the reference routing score alone ranks the zones.
+        XCTAssertEqual(
+            MeshLockAligner.rankMultiViewZoneCandidates(
+                referenceScores: reference, supportingScores: [], maxCandidates: 1
+            ).map(\.zoneIndex),
+            [0]
+        )
+        XCTAssertTrue(MeshLockAligner.rankMultiViewZoneCandidates(
+            referenceScores: [DINOv2CadDetector.ZoneRoutingScore(
+                zoneIndex: 0, routingScore: 0.9, rawPeakScore: -0.7, presenceScore: 0
+            )],
+            supportingScores: []
+        ).isEmpty)
+    }
+
+    func testWithRestoredStateAlwaysRestoresAfterSuccessFailureAndThrow() throws {
+        struct ExpectedError: Error {}
+        var events: [String] = []
+        let value = try MeshLockAligner.withRestoredState(
+            apply: { events.append("apply") },
+            restore: { events.append("restore") },
+            body: { events.append("body"); return 42 }
+        )
+        XCTAssertEqual(value, 42)
+        XCTAssertEqual(events, ["apply", "body", "restore"])
+
+        events = []
+        XCTAssertThrowsError(try MeshLockAligner.withRestoredState(
+            apply: { events.append("apply") },
+            restore: { events.append("restore") },
+            body: { events.append("body"); throw ExpectedError() }
+        ))
+        XCTAssertEqual(events, ["apply", "body", "restore"])
+
+        // Even an apply failure must restore the full-CAD template bank / mesh.
+        events = []
+        XCTAssertThrowsError(try MeshLockAligner.withRestoredState(
+            apply: { events.append("apply"); throw ExpectedError() },
+            restore: { events.append("restore") },
+            body: { events.append("body") }
+        ))
+        XCTAssertEqual(events, ["apply", "restore"])
+    }
 }

@@ -50,7 +50,7 @@ Add `MeshLockKit` in Xcode (**File → Add Package Dependencies…**) or in `Pac
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/manaporkun/MeshLockKit.git", from: "2.2.0"),
+    .package(url: "https://github.com/manaporkun/MeshLockKit.git", from: "2.2.1"),
 ]
 ```
 
@@ -129,7 +129,7 @@ if let hit = try aligner.align(frame: frame, hintSensorUV: tappedSensorUV),
 ## Testing
 
 ```bash
-swift test -c release                            # 248 MeshLockKit + 3 MeshLockARKit XCTests
+swift test -c release                            # 251 MeshLockKit + 3 MeshLockARKit XCTests
 swift test -c release --filter LockQualityTests  # Grade & handoff logic without model weights
 python3 -m unittest scripts/test_export_scripts.py -v  # Offline export script checks
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build && ctest --test-dir build --output-on-failure  # 437 C99 checks
